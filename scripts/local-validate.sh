@@ -117,6 +117,40 @@ fragmented "POST split headers/body" "75" "['POST /baseline11?a=13&b=42 HTTP/1.1
 fragmented "POST split body bytes" "75" "['POST /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n', '2', '0']"
 
 echo
+echo "===== pipelined ====="
+check "GET /pipeline" "ok" "http://localhost:$PORT/pipeline"
+check_header "pipeline Content-Type" "Content-Type" "text/plain" "http://localhost:$PORT/pipeline"
+
+# 8 GET /pipeline requests sent without inter-request reads — server must
+# parse all from one recv and emit 8 responses (we check the response stream
+# contains "ok" 8 times).
+pipe_resp=$(python3 -c "
+import socket
+s = socket.socket()
+s.connect(('localhost', $PORT))
+req = b'GET /pipeline HTTP/1.1\r\nHost: x\r\n\r\n'
+s.sendall(req * 8)
+import time; time.sleep(0.3)
+s.settimeout(2)
+buf = b''
+try:
+    while True:
+        chunk = s.recv(8192)
+        if not chunk: break
+        buf += chunk
+        if buf.count(b'\r\n\r\nok') >= 8: break
+except socket.timeout: pass
+print(buf.count(b'\r\n\r\nok'))
+")
+if [ "$pipe_resp" = "8" ]; then
+    echo "  PASS  8x pipelined /pipeline served from one recv"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL  8x pipelined /pipeline — got $pipe_resp responses, expected 8"
+    FAIL=$((FAIL + 1))
+fi
+
+echo
 echo "===== json ====="
 JSON_OK=true
 for jp in "12:3" "22:7" "31:2" "50:5"; do

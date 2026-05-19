@@ -129,8 +129,18 @@ fn jsonHandler(req: *const zeemo.Request, res: *zeemo.Response) !void {
         items[i].total = @as(i64, items[i].price) * @as(i64, items[i].quantity) * m;
     }
 
-    try res.json(.{
-        .items = items[0..count],
-        .count = @as(u32, count),
-    });
+    // json-comp profile sets Accept-Encoding: gzip — same handler, just
+    // gzip the body in place. json profile sends no Accept-Encoding and
+    // takes the plain branch.
+    if (req.accepts_gzip) {
+        try res.jsonGzipped(.{
+            .items = items[0..count],
+            .count = @as(u32, count),
+        });
+    } else {
+        try res.json(.{
+            .items = items[0..count],
+            .count = @as(u32, count),
+        });
+    }
 }

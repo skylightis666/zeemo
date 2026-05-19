@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const json_ser = @import("json.zig");
+const flate = std.compress.flate;
 
 pub const ContentType = enum {
     text_plain,
@@ -82,6 +83,26 @@ pub const Response = struct {
         var w = std.Io.Writer.fixed(self.out[self.body_pos..]);
         json_ser.write(&w, value) catch return error.ResponseTooLarge;
         self.body_pos += @intCast(w.end);
+    }
+
+    /// JSON body, gzipped. The serializer writes through a deflate stream
+    /// into the response body in place — no intermediate uncompressed
+    /// buffer. Sets `Content-Encoding: gzip` and (unless overridden)
+    /// Content-Type = application/json.
+    ///
+    /// Stack-allocates a 64 KiB sliding-window work buffer per call;
+    /// that's the deflate spec minimum. Callers that can't afford 64 KiB
+    /// of stack should keep using `json()` and skip compression.
+    pub fn jsonGzipped(self: *Response, value: anytype) !void {
+        if (self.content_type != .custom) self.content_type = .application_json;
+        self.content_encoding = "gzip";
+        var work: [flate.max_window_len]u8 = undefined;
+        var out = std.Io.Writer.fixed(self.out[self.body_pos..]);
+        var compress = flate.Compress.init(&out, &work, .gzip, .level_6) catch
+            return error.ResponseTooLarge;
+        json_ser.write(&compress.writer, value) catch return error.ResponseTooLarge;
+        compress.finish() catch return error.ResponseTooLarge;
+        self.body_pos += @intCast(out.end);
     }
 
     /// Raw bytes with given content-type. Use for octet-stream / pre-rendered HTML / etc.
@@ -224,6 +245,19 @@ test "close header" {
     try res.text("bye");
     const bytes = res.finalize();
     try std.testing.expect(std.mem.indexOf(u8, bytes, "Connection: close") != null);
+}
+
+test "jsonGzipped produces a valid gzip stream + Content-Encoding header" {
+    var buf: [4096]u8 = undefined;
+    var res = Response.init(&buf, false);
+    try res.jsonGzipped(.{ .ok = true, .n = @as(u32, 42) });
+    const bytes = res.finalize();
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "Content-Encoding: gzip") != null);
+    const body_start = std.mem.indexOf(u8, bytes, "\r\n\r\n").? + 4;
+    const body = bytes[body_start..];
+    // Gzip magic bytes per RFC 1952.
+    try std.testing.expectEqual(@as(u8, 0x1f), body[0]);
+    try std.testing.expectEqual(@as(u8, 0x8b), body[1]);
 }
 
 test "problem+json error body" {

@@ -26,5 +26,7 @@ pub const ContentType = @import("response.zig").ContentType;
 pub const Method = @import("http.zig").Method;
 pub const HandlerFn = @import("router.zig").HandlerFn;
 pub const Params = @import("router.zig").Params;
+pub const MiddlewareFn = @import("middleware.zig").MiddlewareFn;
+pub const Chain = @import("middleware.zig").Chain;
 pub const json = @import("json.zig");
 pub const static = @import("static.zig");

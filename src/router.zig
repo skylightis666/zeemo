@@ -6,8 +6,9 @@
 
 const std = @import("std");
 const http = @import("http.zig");
+const middleware = @import("middleware.zig");
 
-pub const HandlerFn = *const fn (req: *const @import("request.zig").Request, res: *@import("response.zig").Response) anyerror!void;
+pub const HandlerFn = middleware.HandlerFn;
 
 pub const Params = struct {
     pub const Capacity = 4;

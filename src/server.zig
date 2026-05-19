@@ -18,6 +18,7 @@ const router_mod = @import("router.zig");
 const Router = router_mod.Router;
 const Request = @import("request.zig").Request;
 const Response = @import("response.zig").Response;
+const middleware = @import("middleware.zig");
 
 pub const Config = struct {
     port: u16 = 8080,
@@ -152,6 +153,7 @@ pub const Server = struct {
     allocator: std.mem.Allocator,
     config: Config,
     router: Router,
+    middlewares: std.ArrayList(middleware.MiddlewareFn) = .empty,
     /// Threshold above which inline batching flushes before the next
     /// pipelined response. Leaves room for one more small response.
     inline_flush_at: u32,
@@ -169,7 +171,14 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
+        self.middlewares.deinit(self.allocator);
         self.router.deinit();
+    }
+
+    /// Register a middleware. Middlewares run in registration order around
+    /// the route handler; see `middleware.zig` for the contract.
+    pub fn use(self: *Server, mw: middleware.MiddlewareFn) !void {
+        try self.middlewares.append(self.allocator, mw);
     }
 
     pub fn get(self: *Server, pattern: []const u8, handler: router_mod.HandlerFn) !void {
@@ -406,7 +415,11 @@ pub const Server = struct {
             .params = match.params,
         };
         var res = Response.init(out, parsed.close);
-        match.handler(&req, &res) catch {
+        var chain: middleware.Chain = .{
+            .middlewares = self.middlewares.items,
+            .handler = match.handler,
+        };
+        chain.next(&req, &res) catch {
             return internalError(out, parsed.close);
         };
         return res.finalize();

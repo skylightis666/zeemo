@@ -9,11 +9,18 @@ pub fn main() !void {
     var server = zeemo.Server.init(allocator, .{ .port = 8080 });
     defer server.deinit();
 
+    try server.use(loggerMw);
+
     try server.get("/hello", helloHandler);
     try server.get("/echo/:name", echoHandler);
     try server.get("/json", jsonHandler);
 
     try server.run();
+}
+
+fn loggerMw(req: *const zeemo.Request, res: *zeemo.Response, chain: *zeemo.Chain) !void {
+    try chain.next(req, res);
+    std.log.info("{t} {s} -> {d}", .{ req.method, req.path, res.status_code });
 }
 
 fn helloHandler(_: *const zeemo.Request, res: *zeemo.Response) !void {

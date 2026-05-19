@@ -20,6 +20,9 @@ pub const Request = struct {
     accepts_br: bool = false,
     /// `Accept-Encoding` contained a `gzip` token.
     accepts_gzip: bool = false,
+    /// Raw HTTP header block (slice into the parser buffer). Each line ends
+    /// in CRLF. Surface via `Request.header(name)` rather than reading directly.
+    raw_headers: []const u8 = &.{},
     /// Path params captured by the router (`:name` segments).
     params: router.Params,
 
@@ -96,7 +99,33 @@ pub const Request = struct {
         if (!std.mem.startsWith(u8, self.path, prefix)) return null;
         return self.path[prefix.len..];
     }
+
+    /// Look up an inbound HTTP header by name (case-insensitive per RFC 9110).
+    /// Returns the trimmed value slice (pointing into the parser buffer) or
+    /// null if the header is absent. Repeated headers return the first occurrence.
+    pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
+        var it = std.mem.splitSequence(u8, self.raw_headers, "\r\n");
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (!eqlIgnoreAsciiCase(line[0..colon], name)) continue;
+            var v = line[colon + 1 ..];
+            // Trim leading and trailing OWS.
+            while (v.len > 0 and (v[0] == ' ' or v[0] == '\t')) v = v[1..];
+            while (v.len > 0 and (v[v.len - 1] == ' ' or v[v.len - 1] == '\t')) v = v[0 .. v.len - 1];
+            return v;
+        }
+        return null;
+    }
 };
+
+fn eqlIgnoreAsciiCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (std.ascii.toLower(x) != std.ascii.toLower(y)) return false;
+    }
+    return true;
+}
 
 /// Percent-decode an URL-encoded slice, also turning `+` into space (the
 /// `x-www-form-urlencoded` convention). Returns an allocator-owned copy.
@@ -165,6 +194,24 @@ test "jsonBody parses typed struct" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("alice", parsed.value.name);
     try std.testing.expectEqual(@as(i32, 30), parsed.value.age);
+}
+
+test "header lookup is case-insensitive and trims OWS" {
+    const raw = "Host: example.com\r\nX-Trace-Id:   abc-123  \r\nContent-Type: application/json\r\n";
+    const req: Request = .{
+        .method = .GET,
+        .path = "/x",
+        .raw_query = "",
+        .body = "",
+        .close = false,
+        .raw_headers = raw,
+        .params = .{},
+    };
+    try std.testing.expectEqualStrings("example.com", req.header("Host").?);
+    try std.testing.expectEqualStrings("example.com", req.header("HOST").?);
+    try std.testing.expectEqualStrings("abc-123", req.header("X-Trace-Id").?);
+    try std.testing.expectEqualStrings("application/json", req.header("content-type").?);
+    try std.testing.expect(req.header("Missing") == null);
 }
 
 test "formGet decodes percent-encoding and +" {

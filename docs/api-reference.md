@@ -93,6 +93,10 @@ const Request = struct {
     pub fn param(self: *const Request, name: []const u8, comptime T: type) !T;
     pub fn paramStr(self: *const Request, name: []const u8) ?[]const u8;
 
+    // Header lookup — case-insensitive per RFC 9110; returns the trimmed
+    // value slice, or null if the header is absent.
+    pub fn header(self: *const Request, name: []const u8) ?[]const u8;
+
     // Body parsing
     pub fn jsonBody(self: *const Request, comptime T: type, allocator: std.mem.Allocator) !std.json.Parsed(T);
     pub fn formGet(self: *const Request, allocator: std.mem.Allocator, name: []const u8) !?[]u8;
@@ -135,6 +139,15 @@ const Response = struct {
     pub fn setCustomContentType(self: *Response, ct: []const u8) void;
     // `Content-Encoding: br` / `gzip` / etc.
     pub fn setContentEncoding(self: *Response, encoding: []const u8) void;
+    // Append a user-defined response header. Combined extras cap at 256 B —
+    // beyond that returns error.HeadersTooLarge. Don't pass Content-Type /
+    // Content-Length / Content-Encoding / Connection — the framework owns
+    // those.
+    pub fn setHeader(self: *Response, name: []const u8, value: []const u8) !void;
+
+    // gzip the JSON body in place. Sets Content-Encoding: gzip. Use when
+    // req.accepts_gzip is true.
+    pub fn jsonGzipped(self: *Response, value: anytype) !void;
 
     // Bypass the body builder and hand the server a pre-rendered HTTP
     // response. Used by the static handler for zero-copy serving.

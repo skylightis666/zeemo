@@ -264,7 +264,7 @@ test "handler returns 404 for unknown file" {
     bound_dir = &dir;
     defer bound_dir = null;
 
-    var out: [256]u8 = undefined;
+    var out: [1024]u8 = undefined;
     const req = Request{
         .method = .GET,
         .path = "/static/missing.css",

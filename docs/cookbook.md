@@ -22,10 +22,16 @@ fn requireAuth(req: *const zeemo.Request, res: *zeemo.Response, ch: *zeemo.Chain
 try server.use(requireAuth);
 ```
 
-For JWT or Bearer header parsing, swap `req.query("token")` for a
-header lookup — `req.headers` isn't a built-in yet; for now parse
-manually or use the body. (Adding `req.header("name")` is on the
-roadmap.)
+For Bearer/JWT, swap `req.query("token")` for a header lookup:
+
+```zig
+const auth = req.header("Authorization") orelse return res.problemJson(401, "Unauthorized", "missing Authorization header");
+if (!std.mem.startsWith(u8, auth, "Bearer ")) return res.problemJson(401, "Unauthorized", "expected Bearer token");
+const token = auth["Bearer ".len..];
+```
+
+`req.header` is case-insensitive (per RFC 9110) and returns the trimmed
+value slice from the parser buffer.
 
 ## Validate JSON body
 
@@ -86,20 +92,21 @@ fn listPatients(req: *const zeemo.Request, res: *zeemo.Response) !void {
 
 ```zig
 fn cors(req: *const zeemo.Request, res: *zeemo.Response, ch: *zeemo.Chain) !void {
-    // zeemo's `res` doesn't yet expose arbitrary header setters; until it
-    // does, write the headers inline via `res.printText` for OPTIONS or
-    // attach them through a custom Response wrapper. Roadmap item.
+    try res.setHeader("Access-Control-Allow-Origin", "*");
+    try res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    try res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
     if (req.method == .OPTIONS) {
         res.status(204);
-        return;
+        return; // short-circuit preflight
     }
     try ch.next(req, res);
 }
 ```
 
-(Custom response headers are on the roadmap; for now CORS preflight
-returns 204 without the access-control headers — useful for early
-dev, not enough for production.)
+`res.setHeader` writes into a 256-byte per-response scratch buffer; if
+you exceed that it returns `error.HeadersTooLarge`. Don't pass
+`Content-Type` / `Content-Length` / `Content-Encoding` / `Connection`
+through it — the framework writes those itself.
 
 ## Health check
 

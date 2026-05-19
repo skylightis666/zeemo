@@ -26,11 +26,11 @@ pub const ContentType = enum {
 };
 
 /// Bytes reserved at the head of the output buffer for the HTTP status line
-/// and standard headers. Fits the worst case for our endpoints:
-///     "HTTP/1.1 NNN <reason>\r\nContent-Type: application/octet-stream\r\n"
-///     "Content-Length: NNNNNNNNN\r\nConnection: close\r\n\r\n"
-/// Comfortably under 128 bytes.
-pub const HEADER_GUTTER: u32 = 128;
+/// and standard headers. Fits the worst case for our endpoints — status
+/// line + Content-Type + Content-Length + Connection: close + a handful
+/// of user-set headers (via `setHeader`) before bumping into the body.
+pub const HEADER_GUTTER: u32 = 512;
+pub const EXTRA_HEADERS_MAX: u32 = 256;
 
 pub const Response = struct {
     out: []u8,
@@ -48,6 +48,12 @@ pub const Response = struct {
     /// Used by the static handler to point at pre-baked response buffers
     /// stored elsewhere (mmap'd or arena-allocated at startup).
     pre_baked: ?[]const u8 = null,
+    /// Inline scratch for user-set headers written via `setHeader`.
+    /// `finalize` splices these between the framework's standard headers
+    /// and the body. 256 B fits a comfortable handful — beyond that the
+    /// extra-header call returns `error.HeadersTooLarge`.
+    extra_headers: [EXTRA_HEADERS_MAX]u8 = undefined,
+    extra_headers_len: u16 = 0,
 
     pub fn init(out: []u8, close_conn: bool) Response {
         return .{
@@ -145,6 +151,21 @@ pub const Response = struct {
         self.custom_ct = ct;
     }
 
+    /// Append a single response header. Multiple calls accumulate. The
+    /// combined header bytes are capped at `EXTRA_HEADERS_MAX` (256 B);
+    /// anything beyond returns `error.HeadersTooLarge`.
+    ///
+    /// Don't pass `Content-Type`, `Content-Length`, `Content-Encoding`,
+    /// or `Connection` through here — the framework writes those itself
+    /// based on the body and connection state. Use `setCustomContentType`
+    /// and `setContentEncoding` for those.
+    pub fn setHeader(self: *Response, name: []const u8, value: []const u8) !void {
+        const remaining = self.extra_headers[self.extra_headers_len..];
+        const written = std.fmt.bufPrint(remaining, "{s}: {s}\r\n", .{ name, value }) catch
+            return error.HeadersTooLarge;
+        self.extra_headers_len += @intCast(written.len);
+    }
+
     fn appendBytes(self: *Response, s: []const u8) !void {
         if (self.body_pos + s.len > self.out.len) return error.ResponseTooLarge;
         @memcpy(self.out[self.body_pos..][0..s.len], s);
@@ -169,17 +190,16 @@ pub const Response = struct {
         const reason = statusReason(self.status_code);
         const ct = if (self.content_type == .custom) self.custom_ct else self.content_type.asString();
         const conn_hdr: []const u8 = if (self.close_conn) "Connection: close\r\n" else "";
-        const enc_hdr_buf: [128]u8 = undefined;
-        _ = enc_hdr_buf;
         var enc_hdr: [64]u8 = undefined;
         const enc_str: []const u8 = if (self.content_encoding.len > 0)
             std.fmt.bufPrint(&enc_hdr, "Content-Encoding: {s}\r\n", .{self.content_encoding}) catch ""
         else
             "";
+        const extras = self.extra_headers[0..self.extra_headers_len];
         const hdr = std.fmt.bufPrint(
             &hdr_buf,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}\r\n",
-            .{ self.status_code, reason, ct, body_len, enc_str, conn_hdr },
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}{s}\r\n",
+            .{ self.status_code, reason, ct, body_len, enc_str, conn_hdr, extras },
         ) catch unreachable;
         const h: u32 = @intCast(hdr.len);
         if (h < HEADER_GUTTER and body_len > 0) {
@@ -221,7 +241,7 @@ fn statusReason(code: u16) []const u8 {
 }
 
 test "text response" {
-    var buf: [256]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var res = Response.init(&buf, false);
     try res.text("Hello");
     const bytes = res.finalize();
@@ -231,7 +251,7 @@ test "text response" {
 }
 
 test "json response" {
-    var buf: [512]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var res = Response.init(&buf, false);
     try res.json(.{ .ok = true, .n = @as(u32, 42) });
     const bytes = res.finalize();
@@ -239,8 +259,20 @@ test "json response" {
     try std.testing.expect(std.mem.endsWith(u8, bytes, "{\"ok\":true,\"n\":42}"));
 }
 
+test "setHeader appends user-defined response headers" {
+    var buf: [1024]u8 = undefined;
+    var res = Response.init(&buf, false);
+    try res.setHeader("X-Trace-Id", "abc-123");
+    try res.setHeader("Cache-Control", "no-store");
+    try res.text("ok");
+    const bytes = res.finalize();
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "X-Trace-Id: abc-123") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "Cache-Control: no-store") != null);
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "\r\n\r\nok"));
+}
+
 test "close header" {
-    var buf: [256]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var res = Response.init(&buf, true);
     try res.text("bye");
     const bytes = res.finalize();
@@ -261,7 +293,7 @@ test "jsonGzipped produces a valid gzip stream + Content-Encoding header" {
 }
 
 test "problem+json error body" {
-    var buf: [512]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var res = Response.init(&buf, false);
     try res.problemJson(422, "Invalid input", "name is required");
     const bytes = res.finalize();

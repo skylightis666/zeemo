@@ -499,6 +499,7 @@ pub const Server = struct {
             .close = parsed.close,
             .accepts_br = parsed.accepts_br,
             .accepts_gzip = parsed.accepts_gzip,
+            .raw_headers = parsed.raw_headers,
             .params = match.params,
         };
         var res = Response.init(out, parsed.close);

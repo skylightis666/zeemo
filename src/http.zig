@@ -10,6 +10,11 @@ pub const Request = struct {
     query: []const u8 = &.{},
     /// Body bytes (collected by parser).
     body: []const u8 = &.{},
+    /// Raw header block (slice of the parser buffer), starting right after
+    /// the request line CRLF and ending at — but excluding — the empty
+    /// CRLF that terminates the headers. Each line still has a trailing
+    /// CRLF, which the lookup scanner uses as a delimiter.
+    raw_headers: []const u8 = &.{},
     close: bool = false,
     accepts_br: bool = false,
     accepts_gzip: bool = false,
@@ -37,6 +42,7 @@ pub const Parser = struct {
     path_end: u16 = 0,
     query_start: u16 = 0,
     query_end: u16 = 0,
+    headers_start: u16 = 0,
 
     content_length: u32 = 0,
     is_chunked: bool = false,
@@ -95,6 +101,7 @@ pub const Parser = struct {
         self.path_end = 0;
         self.query_start = 0;
         self.query_end = 0;
+        self.headers_start = 0;
         self.content_length = 0;
         self.is_chunked = false;
         self.close = false;
@@ -144,12 +151,18 @@ pub const Parser = struct {
 
         const path = self.buf[self.path_start..self.path_end];
         const query = self.buf[self.query_start..self.query_end];
+        // headers_end is *past* the empty CRLF terminator; trim it so the
+        // last line still carries its own CRLF (used as a delimiter by the
+        // case-insensitive scan in `Request.header`).
+        const headers_block_end: u32 = if (self.headers_end >= 2) self.headers_end - 2 else self.headers_end;
+        const headers_block = self.buf[self.headers_start..headers_block_end];
 
         return .{ .ready = .{
             .method = self.method,
             .path = path,
             .query = query,
             .body = self.body[0..self.body_len],
+            .raw_headers = headers_block,
             .close = self.close,
             .accepts_br = self.accepts_br,
             .accepts_gzip = self.accepts_gzip,
@@ -268,6 +281,7 @@ pub const Parser = struct {
         if (i >= end) return false;
         if (self.buf[i] != '\r' or self.buf[i + 1] != '\n') return false;
         i += 2;
+        self.headers_start = @intCast(i);
 
         // Headers
         while (i + 1 < end) {

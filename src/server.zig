@@ -34,8 +34,15 @@ pub const Config = struct {
     /// If non-null, restrict workers to this CPU count (defaults to the
     /// container's CPU affinity mask).
     worker_count: ?u32 = null,
-    /// Inline write buffer per connection. Pipelined batches concatenate
-    /// here. JSON responses (oversize) use big_buf instead.
+    /// Per-connection HTTP request-line + headers buffer. Sized to fit the
+    /// largest pipelined burst the server expects (defaults work for the
+    /// HttpArena 16-deep `pipelined` batch with headroom).
+    parser_header_buf: u32 = 2048,
+    /// Per-connection body buffer. Increase for upload-style endpoints
+    /// (e.g. 20 MiB for HttpArena's `upload` profile).
+    parser_body_buf: u32 = 512,
+    /// Inline write buffer per connection. Pipelined small-response
+    /// batches concatenate here. JSON responses (oversize) use big_buf.
     write_inline_bytes: u32 = 4 * 1024,
     /// "Use the big buffer when path starts with this prefix" hook. The
     /// engine entry uses "/json/"; users can change or set to empty to
@@ -43,7 +50,6 @@ pub const Config = struct {
     big_buf_path_prefix: []const u8 = "/json/",
 };
 
-const WRITE_INLINE = 4 * 1024;
 const BIG_BUF_SIZE = 16 * 1024;
 const MAX_FD: usize = 4096;
 const BIG_POOL_SIZE: u32 = 128;
@@ -62,8 +68,8 @@ inline fn udFd(u: u64) linux.fd_t {
 
 const Slot = struct {
     fd: linux.fd_t,
-    parser: http.Parser = .{},
-    write_inline: [WRITE_INLINE]u8 = undefined,
+    parser: http.Parser,
+    write_inline: []u8,
     big_idx: ?u32 = null,
     send_ptr: [*]const u8 = undefined,
     send_len: u32 = 0,
@@ -100,11 +106,31 @@ fn getSlot(fd: linux.fd_t) ?*Slot {
     return slot_table[u];
 }
 
-fn allocSlotFor(fd: linux.fd_t) ?*Slot {
+fn allocSlotFor(server: *const Server, fd: linux.fd_t) ?*Slot {
     const u: usize = @intCast(fd);
     if (u >= MAX_FD) return null;
+    const cfg = &server.config;
     const slot = slot_allocator.create(Slot) catch return null;
-    slot.* = .{ .fd = fd };
+    const header_buf = slot_allocator.alloc(u8, cfg.parser_header_buf) catch {
+        slot_allocator.destroy(slot);
+        return null;
+    };
+    const body_buf = slot_allocator.alloc(u8, cfg.parser_body_buf) catch {
+        slot_allocator.free(header_buf);
+        slot_allocator.destroy(slot);
+        return null;
+    };
+    const write_buf = slot_allocator.alloc(u8, cfg.write_inline_bytes) catch {
+        slot_allocator.free(body_buf);
+        slot_allocator.free(header_buf);
+        slot_allocator.destroy(slot);
+        return null;
+    };
+    slot.* = .{
+        .fd = fd,
+        .parser = .{ .buf = header_buf, .body = body_buf },
+        .write_inline = write_buf,
+    };
     slot_table[u] = slot;
     return slot;
 }
@@ -114,6 +140,9 @@ fn freeSlotFor(fd: linux.fd_t) void {
     if (u >= MAX_FD) return;
     if (slot_table[u]) |slot| {
         if (slot.big_idx) |b| bigRelease(b);
+        slot_allocator.free(slot.parser.buf);
+        slot_allocator.free(slot.parser.body);
+        slot_allocator.free(slot.write_inline);
         slot_allocator.destroy(slot);
         slot_table[u] = null;
     }
@@ -132,7 +161,10 @@ pub const Server = struct {
             .allocator = allocator,
             .config = config,
             .router = Router.init(allocator),
-            .inline_flush_at = WRITE_INLINE - 256,
+            .inline_flush_at = if (config.write_inline_bytes > 256)
+                config.write_inline_bytes - 256
+            else
+                config.write_inline_bytes / 2,
         };
     }
 
@@ -229,14 +261,13 @@ pub const Server = struct {
     }
 
     fn handleAccept(self: *const Server, ring: *IoUring, listen_fd: linux.fd_t, cqe: *linux.io_uring_cqe) !void {
-        _ = self;
         const more = (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
         if (cqe.res < 0) {
             if (!more) _ = try ring.accept_multishot(ud(.accept, 0), listen_fd, null, null, 0);
             return;
         }
         const fd: linux.fd_t = @intCast(cqe.res);
-        const slot = allocSlotFor(fd) orelse {
+        const slot = allocSlotFor(self, fd) orelse {
             _ = linux.close(fd);
             if (!more) _ = try ring.accept_multishot(ud(.accept, 0), listen_fd, null, null, 0);
             return;
@@ -327,6 +358,21 @@ pub const Server = struct {
                     }
                     const out = slot.write_inline[inline_pos..];
                     const out_bytes = try dispatchHandler(self, parsed, out);
+                    if (!ptrInsideSlice(out_bytes.ptr, slot.write_inline)) {
+                        // Handler called Response.sendPreBaked — bytes live
+                        // outside the inline buffer (mmap'd / arena). Flush
+                        // queued inline first (don't reset parser yet; the
+                        // pre-baked request re-yields on the next drain
+                        // pass), or if inline is empty, ship the external
+                        // bytes directly.
+                        if (inline_pos > 0) {
+                            try submitInline(ring, slot, inline_pos, false);
+                            return;
+                        }
+                        slot.parser.reset(slot.parser.consumed());
+                        try submitExternal(ring, slot, out_bytes, parsed.close);
+                        return;
+                    }
                     inline_pos += @intCast(out_bytes.len);
                     slot.parser.reset(slot.parser.consumed());
                     if (parsed.close) {
@@ -355,6 +401,8 @@ pub const Server = struct {
             .raw_query = parsed.query,
             .body = parsed.body,
             .close = parsed.close,
+            .accepts_br = parsed.accepts_br,
+            .accepts_gzip = parsed.accepts_gzip,
             .params = match.params,
         };
         var res = Response.init(out, parsed.close);
@@ -366,7 +414,7 @@ pub const Server = struct {
 };
 
 fn submitInline(ring: *IoUring, slot: *Slot, len: u32, close_after: bool) !void {
-    slot.send_ptr = &slot.write_inline;
+    slot.send_ptr = slot.write_inline.ptr;
     slot.send_len = len;
     slot.send_off = 0;
     slot.close_after_send = close_after;
@@ -380,6 +428,20 @@ fn submitBig(ring: *IoUring, slot: *Slot, len: u32, close_after: bool) !void {
     slot.send_off = 0;
     slot.close_after_send = close_after;
     _ = try ring.send(ud(.send, slot.fd), slot.fd, buf[0..len], linux.MSG.NOSIGNAL);
+}
+
+fn submitExternal(ring: *IoUring, slot: *Slot, bytes: []const u8, close_after: bool) !void {
+    slot.send_ptr = bytes.ptr;
+    slot.send_len = @intCast(bytes.len);
+    slot.send_off = 0;
+    slot.close_after_send = close_after;
+    _ = try ring.send(ud(.send, slot.fd), slot.fd, bytes, linux.MSG.NOSIGNAL);
+}
+
+fn ptrInsideSlice(ptr: [*]const u8, slice: []const u8) bool {
+    const start = @intFromPtr(slice.ptr);
+    const ptr_addr = @intFromPtr(ptr);
+    return ptr_addr >= start and ptr_addr < start + slice.len;
 }
 
 fn notFound(out: []u8, close: bool) []const u8 {

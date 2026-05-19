@@ -27,3 +27,4 @@ pub const Method = @import("http.zig").Method;
 pub const HandlerFn = @import("router.zig").HandlerFn;
 pub const Params = @import("router.zig").Params;
 pub const json = @import("json.zig");
+pub const static = @import("static.zig");

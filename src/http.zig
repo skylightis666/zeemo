@@ -11,6 +11,8 @@ pub const Request = struct {
     /// Body bytes (collected by parser).
     body: []const u8 = &.{},
     close: bool = false,
+    accepts_br: bool = false,
+    accepts_gzip: bool = false,
 };
 
 /// Incremental HTTP/1.1 request parser. Accumulates bytes into an internal
@@ -23,7 +25,7 @@ pub const Request = struct {
 /// request is dispatched call `reset()` and any leftover bytes (pipelining)
 /// remain at the start of the buffer.
 pub const Parser = struct {
-    buf: [BUF_SIZE]u8 = undefined,
+    buf: []u8,
     len: u32 = 0,
     /// Position up to which we've already searched for the header
     /// terminator — avoids rescanning on every recv.
@@ -39,11 +41,16 @@ pub const Parser = struct {
     content_length: u32 = 0,
     is_chunked: bool = false,
     close: bool = false,
+    /// Set from Accept-Encoding header. Lets static / json-comp handlers
+    /// pick a pre-compressed variant without re-parsing the header.
+    accepts_br: bool = false,
+    accepts_gzip: bool = false,
 
     /// Body accumulator (separate from header buffer to keep header offsets
-    /// valid after pipelining shifts). Sized for the validation workload
-    /// (POST bodies ≤ 3 digits, JSON GET has no body).
-    body: [BODY_MAX]u8 = undefined,
+    /// valid after pipelining shifts). Sized by the caller — for the
+    /// HttpArena workload 512 B is plenty; an upload-style server would
+    /// allocate megabytes here.
+    body: []u8,
     body_len: u32 = 0,
 
     /// Chunked-decoding state machine, used only while is_chunked.
@@ -53,15 +60,14 @@ pub const Parser = struct {
     /// has advanced. Set to headers_end when chunked mode is detected.
     chunk_pos: u32 = 0,
 
-    /// Header-accumulation buffer. Sized to fit the largest pipelined
-    /// burst the bench profiles emit: 16 requests × ~80 B headers = ~1.3 KB
-    /// for the `pipelined` profile, comfortably below 2 KiB. Validation's
-    /// fragmentation tests stay tiny too.
-    pub const BUF_SIZE = 2048;
-    /// Body buffer. Validation sends ≤ 4-byte bodies; gcannon's baseline
-    /// POSTs are short integers. 512 B is well above realistic load while
-    /// staying ~8× leaner than the old 4 KiB.
-    pub const BODY_MAX = 512;
+    /// Suggested header buffer size. The framework passes whatever it
+    /// likes; 2 KiB fits the bench's pipelined batch (~1.3 KiB) with
+    /// headroom for split-fragment tests.
+    pub const DEFAULT_HEADER_BUF: u32 = 2048;
+    /// Suggested body buffer size. 512 B handles the HttpArena baseline
+    /// POSTs (≤ 4 bytes) and small JSON bodies. Upload-style servers
+    /// should allocate larger.
+    pub const DEFAULT_BODY_BUF: u32 = 512;
 
     const ChunkState = enum { size, size_cr, data, data_cr, data_lf, trailer_cr, trailer_lf, done };
 
@@ -96,6 +102,8 @@ pub const Parser = struct {
         self.chunk_state = .size;
         self.chunk_remaining = 0;
         self.chunk_pos = 0;
+        self.accepts_br = false;
+        self.accepts_gzip = false;
     }
 
     /// Returns a writable slice the caller passes to recv(). After recv
@@ -106,7 +114,7 @@ pub const Parser = struct {
 
     pub fn feed(self: *Parser, n: u32) FeedResult {
         self.len += n;
-        if (self.len > BUF_SIZE) return .protocol_error;
+        if (self.len > self.buf.len) return .protocol_error;
 
         if (self.headers_end == 0) {
             // Scan only the newly arrived bytes (plus 3 bytes of overlap to
@@ -129,7 +137,7 @@ pub const Parser = struct {
             const have = self.len - self.headers_end;
             if (have < self.content_length) return .need_more;
             // Copy body bytes into the body buffer.
-            if (self.content_length > BODY_MAX) return .protocol_error;
+            if (self.content_length > self.body.len) return .protocol_error;
             @memcpy(self.body[0..self.content_length], self.buf[self.headers_end..][0..self.content_length]);
             self.body_len = self.content_length;
         }
@@ -143,6 +151,8 @@ pub const Parser = struct {
             .query = query,
             .body = self.body[0..self.body_len],
             .close = self.close,
+            .accepts_br = self.accepts_br,
+            .accepts_gzip = self.accepts_gzip,
         } };
     }
 
@@ -185,7 +195,7 @@ pub const Parser = struct {
                 },
                 .data => {
                     const take = @min(self.chunk_remaining, self.len - self.chunk_pos);
-                    if (self.body_len + take > BODY_MAX) return false;
+                    if (self.body_len + take > self.body.len) return false;
                     @memcpy(self.body[self.body_len..][0..take], self.buf[self.chunk_pos..][0..take]);
                     self.body_len += take;
                     self.chunk_remaining -= take;
@@ -284,6 +294,9 @@ pub const Parser = struct {
                 if (containsTokenIgnoreCase(value, "chunked")) self.is_chunked = true;
             } else if (eqlIgnoreAsciiCase(name, "connection")) {
                 if (containsTokenIgnoreCase(value, "close")) self.close = true;
+            } else if (eqlIgnoreAsciiCase(name, "accept-encoding")) {
+                if (containsTokenIgnoreCase(value, "br")) self.accepts_br = true;
+                if (containsTokenIgnoreCase(value, "gzip")) self.accepts_gzip = true;
             }
 
             if (self.buf[i] != '\r' or self.buf[i + 1] != '\n') return false;
@@ -311,7 +324,9 @@ fn containsTokenIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 }
 
 test "GET baseline11 simple" {
-    var p: Parser = .{};
+    var hdr_buf: [2048]u8 = undefined;
+    var body_buf: [512]u8 = undefined;
+    var p: Parser = .{ .buf = &hdr_buf, .body = &body_buf };
     const data = "GET /baseline11?a=13&b=42 HTTP/1.1\r\nHost: x\r\n\r\n";
     @memcpy(p.recv_slot()[0..data.len], data);
     const r = p.feed(@intCast(data.len));
@@ -325,7 +340,9 @@ test "GET baseline11 simple" {
 }
 
 test "POST baseline11 content-length" {
-    var p: Parser = .{};
+    var hdr_buf: [2048]u8 = undefined;
+    var body_buf: [512]u8 = undefined;
+    var p: Parser = .{ .buf = &hdr_buf, .body = &body_buf };
     const data = "POST /baseline11?a=13&b=42 HTTP/1.1\r\nContent-Length: 2\r\n\r\n20";
     @memcpy(p.recv_slot()[0..data.len], data);
     const r = p.feed(@intCast(data.len));
@@ -334,7 +351,9 @@ test "POST baseline11 content-length" {
 }
 
 test "POST baseline11 fragmented" {
-    var p: Parser = .{};
+    var hdr_buf: [2048]u8 = undefined;
+    var body_buf: [512]u8 = undefined;
+    var p: Parser = .{ .buf = &hdr_buf, .body = &body_buf };
     const part1 = "POST /baseline11?a=13&b=42 HTTP/1.1\r\nContent-Length: 2\r\n\r\n";
     const part2 = "2";
     const part3 = "0";
@@ -352,7 +371,9 @@ test "POST baseline11 fragmented" {
 }
 
 test "POST baseline11 chunked" {
-    var p: Parser = .{};
+    var hdr_buf: [2048]u8 = undefined;
+    var body_buf: [512]u8 = undefined;
+    var p: Parser = .{ .buf = &hdr_buf, .body = &body_buf };
     const data = "POST /baseline11?a=13&b=42 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n20\r\n0\r\n\r\n";
     @memcpy(p.recv_slot()[0..data.len], data);
     const r = p.feed(@intCast(data.len));
@@ -361,7 +382,9 @@ test "POST baseline11 chunked" {
 }
 
 test "two pipelined requests in one recv" {
-    var p: Parser = .{};
+    var hdr_buf: [2048]u8 = undefined;
+    var body_buf: [512]u8 = undefined;
+    var p: Parser = .{ .buf = &hdr_buf, .body = &body_buf };
     const data = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
     @memcpy(p.recv_slot()[0..data.len], data);
     const r1 = p.feed(@intCast(data.len));
@@ -381,7 +404,9 @@ test "two pipelined requests in one recv" {
 }
 
 test "split request line" {
-    var p: Parser = .{};
+    var hdr_buf: [2048]u8 = undefined;
+    var body_buf: [512]u8 = undefined;
+    var p: Parser = .{ .buf = &hdr_buf, .body = &body_buf };
     const part1 = "GET /baseli";
     const part2 = "ne11?a=13&b=42 HTTP/1.1\r\n";
     const part3 = "Host: localhost\r\nConnection: close\r\n\r\n";

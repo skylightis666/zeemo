@@ -16,6 +16,10 @@ pub const Request = struct {
     body: []const u8,
     /// Set when the client sent `Connection: close`.
     close: bool,
+    /// `Accept-Encoding` contained a `br` token.
+    accepts_br: bool = false,
+    /// `Accept-Encoding` contained a `gzip` token.
+    accepts_gzip: bool = false,
     /// Path params captured by the router (`:name` segments).
     params: router.Params,
 
@@ -32,16 +36,6 @@ pub const Request = struct {
     pub fn queryInt(self: *const Request, name: []const u8, comptime T: type) ?T {
         const v = self.query(name) orelse return null;
         return std.fmt.parseInt(T, v, 10) catch null;
-    }
-
-    /// Sum integer values of the listed query params. Missing or unparseable
-    /// values contribute 0. Mirrors the baseline11 workload.
-    pub fn querySumInt(self: *const Request, names: []const []const u8) i64 {
-        var sum: i64 = 0;
-        for (names) |n| {
-            if (self.queryInt(n, i64)) |v| sum += v;
-        }
-        return sum;
     }
 
     pub fn param(self: *const Request, name: []const u8, comptime T: type) !T {
@@ -75,5 +69,4 @@ test "query parsing" {
     try std.testing.expectEqualStrings("3", req.query("m").?);
     try std.testing.expect(req.query("z") == null);
     try std.testing.expectEqual(@as(?i64, 13), req.queryInt("a", i64));
-    try std.testing.expectEqual(@as(i64, 55), req.querySumInt(&.{ "a", "b" }));
 }

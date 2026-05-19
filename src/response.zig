@@ -38,9 +38,15 @@ pub const Response = struct {
     content_type: ContentType = .text_plain,
     /// Custom Content-Type string (when `content_type == .custom`).
     custom_ct: []const u8 = "",
+    /// Optional `Content-Encoding` value (e.g. "br", "gzip"). Skipped if "".
+    content_encoding: []const u8 = "",
     /// Server requested to close the connection after this response. Set on
     /// request side (Connection: close header) and forwarded here at init.
     close_conn: bool = false,
+    /// Bypass finalize() and have the server send these bytes directly.
+    /// Used by the static handler to point at pre-baked response buffers
+    /// stored elsewhere (mmap'd or arena-allocated at startup).
+    pre_baked: ?[]const u8 = null,
 
     pub fn init(out: []u8, close_conn: bool) Response {
         return .{
@@ -80,6 +86,23 @@ pub const Response = struct {
         try self.appendBytes(bytes);
     }
 
+    /// Hand the server a fully pre-rendered HTTP response (status line +
+    /// headers + body). The server skips finalize() and sends the slice
+    /// verbatim. Used by the static handler to dispatch mmap'd file
+    /// responses without copying.
+    pub fn sendPreBaked(self: *Response, bytes: []const u8) void {
+        self.pre_baked = bytes;
+    }
+
+    pub fn setContentEncoding(self: *Response, encoding: []const u8) void {
+        self.content_encoding = encoding;
+    }
+
+    pub fn setCustomContentType(self: *Response, ct: []const u8) void {
+        self.content_type = .custom;
+        self.custom_ct = ct;
+    }
+
     fn appendBytes(self: *Response, s: []const u8) !void {
         if (self.body_pos + s.len > self.out.len) return error.ResponseTooLarge;
         @memcpy(self.out[self.body_pos..][0..s.len], s);
@@ -98,15 +121,23 @@ pub const Response = struct {
     /// `[H..]`. One left-shift memcpy per response (~80 B for baseline,
     /// ~10 KiB for JSON — comfortably within memory bandwidth).
     pub fn finalize(self: *Response) []const u8 {
+        if (self.pre_baked) |bytes| return bytes;
         const body_len: u32 = self.body_pos - HEADER_GUTTER;
         var hdr_buf: [HEADER_GUTTER]u8 = undefined;
         const reason = statusReason(self.status_code);
-        const ct = self.content_type.asString();
+        const ct = if (self.content_type == .custom) self.custom_ct else self.content_type.asString();
         const conn_hdr: []const u8 = if (self.close_conn) "Connection: close\r\n" else "";
+        const enc_hdr_buf: [128]u8 = undefined;
+        _ = enc_hdr_buf;
+        var enc_hdr: [64]u8 = undefined;
+        const enc_str: []const u8 = if (self.content_encoding.len > 0)
+            std.fmt.bufPrint(&enc_hdr, "Content-Encoding: {s}\r\n", .{self.content_encoding}) catch ""
+        else
+            "";
         const hdr = std.fmt.bufPrint(
             &hdr_buf,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}\r\n",
-            .{ self.status_code, reason, ct, body_len, conn_hdr },
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}{s}\r\n",
+            .{ self.status_code, reason, ct, body_len, enc_str, conn_hdr },
         ) catch unreachable;
         const h: u32 = @intCast(hdr.len);
         if (h < HEADER_GUTTER and body_len > 0) {

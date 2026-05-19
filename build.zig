@@ -25,6 +25,23 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(hello);
 
+    // HttpArena tuned-category entry. Uses the zeemo lib through its
+    // public API exactly like an external project would — once we publish
+    // and the standalone `frameworks/zeemo-tuned/` PR fetches zeemo via
+    // `zig fetch --save`, the consumer side will look identical.
+    const tuned_mod = b.createModule(.{
+        .root_source_file = b.path("examples/httparena-tuned/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = true,
+    });
+    tuned_mod.addImport("zeemo", zeemo_mod);
+    const tuned_exe = b.addExecutable(.{
+        .name = "zeemo-tuned",
+        .root_module = tuned_mod,
+    });
+    b.installArtifact(tuned_exe);
+
     // Library unit tests — run via `zig build test`.
     const lib_tests = b.addTest(.{ .root_module = zeemo_mod });
     const run_lib_tests = b.addRunArtifact(lib_tests);

@@ -68,6 +68,15 @@ pub fn main() !void {
         // Tuned-allowed knobs:
         .write_inline_bytes = 4 * 1024,
         .big_buf_path_prefix = "/json/",
+        // Upload profile sends 20 MiB POST bodies. Both the recv buffer
+        // (parser_header_buf — receives raw socket bytes) and the body
+        // accumulator have to be large enough; the parser collects body
+        // bytes through the recv buffer before copying them out. Both
+        // are page_allocator-backed slices reserved at accept time —
+        // 22 MiB virtual per slot, lazily faulted in, near-zero RSS
+        // unless an actual upload lands on that slot.
+        .parser_header_buf = 22 * 1024 * 1024,
+        .parser_body_buf = 20 * 1024 * 1024,
     });
     defer server.deinit();
 
@@ -75,6 +84,7 @@ pub fn main() !void {
     try server.post("/baseline11", baseline11);
     try server.get("/pipeline", pipeline);
     try server.get("/json/:count", jsonHandler);
+    try server.post("/upload", uploadHandler);
     try server.staticMount("/static/", "/data/static", zeemo.static.registerHandler());
 
     try server.run();
@@ -92,6 +102,13 @@ fn baseline11(req: *const zeemo.Request, res: *zeemo.Response) !void {
 
 fn pipeline(_: *const zeemo.Request, res: *zeemo.Response) !void {
     try res.text("ok");
+}
+
+fn uploadHandler(req: *const zeemo.Request, res: *zeemo.Response) !void {
+    // HttpArena's `upload` profile sends a 20 MiB body and expects the
+    // byte count back. The body is already accumulated in `req.body` by
+    // the parser — we just print its length.
+    try res.printText("{d}", .{req.body.len});
 }
 
 fn jsonHandler(req: *const zeemo.Request, res: *zeemo.Response) !void {

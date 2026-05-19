@@ -72,9 +72,13 @@ pub const Response = struct {
         self.body_pos += @intCast(written.len);
     }
 
-    /// JSON body via the comptime generic serializer.
+    /// JSON body via the comptime generic serializer. Defaults the
+    /// Content-Type to `application/json` *only if the caller hasn't
+    /// already set a custom one* — letting handlers use FHIR's
+    /// `application/fhir+json` or other JSON-flavored content types
+    /// without being overridden by this call.
     pub fn json(self: *Response, value: anytype) !void {
-        self.content_type = .application_json;
+        if (self.content_type != .custom) self.content_type = .application_json;
         var w = std.Io.Writer.fixed(self.out[self.body_pos..]);
         json_ser.write(&w, value) catch return error.ResponseTooLarge;
         self.body_pos += @intCast(w.end);
@@ -171,12 +175,26 @@ pub const Response = struct {
 fn statusReason(code: u16) []const u8 {
     return switch (code) {
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         301 => "Moved Permanently",
         302 => "Found",
+        304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         else => "OK",
     };
 }

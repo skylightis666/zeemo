@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Method = enum { GET, POST, OTHER };
+pub const Method = enum { GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, OTHER };
 
 pub const Request = struct {
     method: Method = .OTHER,
@@ -236,13 +236,14 @@ pub const Parser = struct {
         while (i < end and self.buf[i] != ' ') : (i += 1) {}
         if (i == end) return false;
         const method = self.buf[method_start..i];
-        if (std.mem.eql(u8, method, "GET")) {
-            self.method = .GET;
-        } else if (std.mem.eql(u8, method, "POST")) {
-            self.method = .POST;
-        } else {
-            self.method = .OTHER;
-        }
+        self.method = if (std.mem.eql(u8, method, "GET")) .GET
+        else if (std.mem.eql(u8, method, "POST")) .POST
+        else if (std.mem.eql(u8, method, "PUT")) .PUT
+        else if (std.mem.eql(u8, method, "DELETE")) .DELETE
+        else if (std.mem.eql(u8, method, "PATCH")) .PATCH
+        else if (std.mem.eql(u8, method, "HEAD")) .HEAD
+        else if (std.mem.eql(u8, method, "OPTIONS")) .OPTIONS
+        else .OTHER;
         i += 1; // skip space
 
         // Path (until SP or '?')

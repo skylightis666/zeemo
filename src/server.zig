@@ -207,6 +207,18 @@ pub const Server = struct {
         try self.router.post(pattern, handler);
     }
 
+    pub fn put(self: *Server, pattern: []const u8, handler: router_mod.HandlerFn) !void {
+        try self.router.put(pattern, handler);
+    }
+
+    pub fn delete_(self: *Server, pattern: []const u8, handler: router_mod.HandlerFn) !void {
+        try self.router.delete_(pattern, handler);
+    }
+
+    pub fn patch(self: *Server, pattern: []const u8, handler: router_mod.HandlerFn) !void {
+        try self.router.patch(pattern, handler);
+    }
+
     pub fn staticMount(self: *Server, url_prefix: []const u8, fs_root: []const u8, handler: router_mod.HandlerFn) !void {
         try self.router.staticMount(url_prefix, fs_root, handler);
     }

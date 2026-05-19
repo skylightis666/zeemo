@@ -42,6 +42,22 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(tuned_exe);
 
+    // FHIR Patient API example — a realistic small REST service that
+    // exercises middleware, error handling, JSON-in body parsing, and
+    // multiple HTTP verbs.
+    const fhir_mod = b.createModule(.{
+        .root_source_file = b.path("examples/fhir-patient/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = true,
+    });
+    fhir_mod.addImport("zeemo", zeemo_mod);
+    const fhir_exe = b.addExecutable(.{
+        .name = "fhir-patient",
+        .root_module = fhir_mod,
+    });
+    b.installArtifact(fhir_exe);
+
     // Library unit tests — run via `zig build test`.
     const lib_tests = b.addTest(.{ .root_module = zeemo_mod });
     const run_lib_tests = b.addRunArtifact(lib_tests);

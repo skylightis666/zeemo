@@ -71,6 +71,20 @@ pub const Router = struct {
         try self.add(.POST, pattern, handler);
     }
 
+    pub fn put(self: *Router, pattern: []const u8, handler: HandlerFn) !void {
+        try self.add(.PUT, pattern, handler);
+    }
+
+    /// Underscore-suffixed because `delete` is sometimes confusing alongside
+    /// the allocator's `destroy`; pick whichever name fits your style guide.
+    pub fn delete_(self: *Router, pattern: []const u8, handler: HandlerFn) !void {
+        try self.add(.DELETE, pattern, handler);
+    }
+
+    pub fn patch(self: *Router, pattern: []const u8, handler: HandlerFn) !void {
+        try self.add(.PATCH, pattern, handler);
+    }
+
     /// Register a static-file mount: requests to `url_prefix` are served from
     /// files under `fs_root`. The handler is supplied by the caller — usually
     /// a stock implementation from `zeemo.static`.

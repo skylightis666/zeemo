@@ -25,6 +25,16 @@ const Response = @import("response.zig").Response;
 
 pub const HandlerFn = *const fn (req: *const Request, res: *Response) anyerror!void;
 pub const MiddlewareFn = *const fn (req: *const Request, res: *Response, chain: *Chain) anyerror!void;
+/// Server-level catch-all for handler and middleware errors. The default
+/// implementation writes a 500 problem+json. Override via
+/// `Server.onError`.
+pub const ErrorHandlerFn = *const fn (req: *const Request, res: *Response, err: anyerror) anyerror!void;
+
+pub fn defaultErrorHandler(_: *const Request, res: *Response, err: anyerror) anyerror!void {
+    var detail_buf: [128]u8 = undefined;
+    const detail = std.fmt.bufPrint(&detail_buf, "{t}", .{err}) catch "error";
+    try res.problemJson(500, "Internal Server Error", detail);
+}
 
 /// Per-request iterator over the middleware chain. The server stack-
 /// allocates a Chain for each request and passes its pointer to each

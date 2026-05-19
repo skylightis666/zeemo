@@ -154,6 +154,9 @@ pub const Server = struct {
     config: Config,
     router: Router,
     middlewares: std.ArrayList(middleware.MiddlewareFn) = .empty,
+    /// Catches errors propagated up from middlewares or the route handler
+    /// and renders a response. Defaults to a 500 problem+json.
+    error_handler: middleware.ErrorHandlerFn = middleware.defaultErrorHandler,
     /// Threshold above which inline batching flushes before the next
     /// pipelined response. Leaves room for one more small response.
     inline_flush_at: u32,
@@ -179,6 +182,13 @@ pub const Server = struct {
     /// the route handler; see `middleware.zig` for the contract.
     pub fn use(self: *Server, mw: middleware.MiddlewareFn) !void {
         try self.middlewares.append(self.allocator, mw);
+    }
+
+    /// Override the server-level error handler. Receives any error a
+    /// middleware or handler propagates up — the chain stops there and the
+    /// error handler's response is what the client sees.
+    pub fn onError(self: *Server, handler: middleware.ErrorHandlerFn) void {
+        self.error_handler = handler;
     }
 
     pub fn get(self: *Server, pattern: []const u8, handler: router_mod.HandlerFn) !void {
@@ -419,8 +429,16 @@ pub const Server = struct {
             .middlewares = self.middlewares.items,
             .handler = match.handler,
         };
-        chain.next(&req, &res) catch {
-            return internalError(out, parsed.close);
+        chain.next(&req, &res) catch |err| {
+            // Discard any partial body the failing handler wrote: start a
+            // fresh response in the same buffer and let the error handler
+            // render from scratch. If the error handler itself errors, fall
+            // through to the canned 500.
+            var err_res = Response.init(out, parsed.close);
+            self.error_handler(&req, &err_res, err) catch {
+                return internalError(out, parsed.close);
+            };
+            return err_res.finalize();
         };
         return res.finalize();
     }

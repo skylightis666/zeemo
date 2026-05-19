@@ -86,6 +86,23 @@ pub const Response = struct {
         try self.appendBytes(bytes);
     }
 
+    /// RFC 7807 problem details JSON. Sets status, content-type
+    /// (`application/problem+json` per RFC), and writes the standard
+    /// `{type, title, status, detail}` body. Good default error format
+    /// for REST/FHIR-style APIs.
+    pub fn problemJson(self: *Response, status_code: u16, title: []const u8, detail: []const u8) !void {
+        self.status(status_code);
+        self.setCustomContentType("application/problem+json");
+        var w = std.Io.Writer.fixed(self.out[self.body_pos..]);
+        json_ser.write(&w, .{
+            .type = "about:blank",
+            .title = title,
+            .status = status_code,
+            .detail = detail,
+        }) catch return error.ResponseTooLarge;
+        self.body_pos += @intCast(w.end);
+    }
+
     /// Hand the server a fully pre-rendered HTTP response (status line +
     /// headers + body). The server skips finalize() and sends the slice
     /// verbatim. Used by the static handler to dispatch mmap'd file
@@ -189,4 +206,15 @@ test "close header" {
     try res.text("bye");
     const bytes = res.finalize();
     try std.testing.expect(std.mem.indexOf(u8, bytes, "Connection: close") != null);
+}
+
+test "problem+json error body" {
+    var buf: [512]u8 = undefined;
+    var res = Response.init(&buf, false);
+    try res.problemJson(422, "Invalid input", "name is required");
+    const bytes = res.finalize();
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 422") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "Content-Type: application/problem+json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"status\":422") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"title\":\"Invalid input\"") != null);
 }

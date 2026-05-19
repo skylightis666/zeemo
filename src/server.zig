@@ -84,6 +84,14 @@ var big_pool: [BIG_POOL_SIZE][BIG_BUF_SIZE]u8 = undefined;
 var big_used: [BIG_POOL_SIZE]bool = undefined;
 const slot_allocator = std.heap.page_allocator;
 
+/// SIGTERM / SIGINT writes `true` here; each worker checks once per CQE
+/// batch and exits its loop. Used by the drain path in `workerMain`.
+var should_stop: bool = false;
+
+fn signalStop(_: linux.SIG) callconv(.c) void {
+    @atomicStore(bool, &should_stop, true, .seq_cst);
+}
+
 fn bigAcquire() ?u32 {
     var i: u32 = 0;
     while (i < BIG_POOL_SIZE) : (i += 1) {
@@ -203,17 +211,30 @@ pub const Server = struct {
         try self.router.staticMount(url_prefix, fs_root, handler);
     }
 
-    /// Fork one worker per allowed CPU, run io_uring loops. Never returns
-    /// under normal operation.
+    /// Fork one worker per allowed CPU, run io_uring loops. Returns when
+    /// SIGTERM or SIGINT triggers a graceful shutdown.
     pub fn run(self: *Server) !void {
         if (builtin.os.tag != .linux) @panic("zeemo only runs on Linux");
 
-        var sa: linux.Sigaction = .{
+        // SIGPIPE: ignore — `send()` will surface peer-close as -EPIPE on
+        // its CQE instead of killing the process.
+        var sa_ign: linux.Sigaction = .{
             .handler = .{ .handler = linux.SIG.IGN },
             .mask = std.mem.zeroes(linux.sigset_t),
             .flags = 0,
         };
-        _ = linux.sigaction(linux.SIG.PIPE, &sa, null);
+        _ = linux.sigaction(linux.SIG.PIPE, &sa_ign, null);
+
+        // SIGTERM / SIGINT: signal workers to drain and exit. The handler
+        // only flips an atomic; the actual shutdown happens in the worker
+        // loop's CQE pass between batches.
+        var sa_stop: linux.Sigaction = .{
+            .handler = .{ .handler = signalStop },
+            .mask = std.mem.zeroes(linux.sigset_t),
+            .flags = 0,
+        };
+        _ = linux.sigaction(linux.SIG.TERM, &sa_stop, null);
+        _ = linux.sigaction(linux.SIG.INT, &sa_stop, null);
 
         var cpu_set: linux.cpu_set_t = undefined;
         if (linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &cpu_set) != 0)
@@ -232,6 +253,11 @@ pub const Server = struct {
             switch (linux.errno(r)) {
                 .SUCCESS => {
                     if (r == 0) {
+                        // If the parent dies (Docker SIGKILL, crash, etc), the
+                        // kernel sends SIGTERM to this child so it exits its
+                        // io_uring loop via the same drain path as a normal
+                        // signal — no zombie workers.
+                        _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.TERM), 0, 0, 0);
                         pinToCpu(cpu_list[i]);
                         self.workerMain(i) catch |err| {
                             std.log.err("zeemo worker {d}: {t}", .{ i, err });
@@ -258,14 +284,53 @@ pub const Server = struct {
         _ = try ring.accept_multishot(ud(.accept, 0), listen_fd, null, null, 0);
 
         var cqes: [256]linux.io_uring_cqe = undefined;
-        while (true) {
-            _ = try ring.submit_and_wait(1);
+        while (!@atomicLoad(bool, &should_stop, .seq_cst)) {
+            _ = ring.submit_and_wait(1) catch |err| switch (err) {
+                error.SignalInterrupt => continue,
+                else => return err,
+            };
             const n = try ring.copy_cqes(&cqes, 0);
             var k: u32 = 0;
             while (k < n) : (k += 1) {
                 self.handleCqe(&ring, listen_fd, &cqes[k]) catch |err| {
                     std.log.warn("zeemo cqe: {t}", .{err});
                 };
+            }
+        }
+        std.log.info("zeemo: worker {d} draining for shutdown", .{worker_id});
+        // Close the listener so the kernel rejects new SYNs while we drain
+        // in-flight connections.
+        _ = linux.close(listen_fd);
+        try drainPending(self, &ring, listen_fd, &cqes);
+    }
+
+    /// Run a bounded drain pass after the shutdown flag flips. We process
+    /// queued CQEs (so any pending `send` / `close` ops complete cleanly)
+    /// and then close every open connection. Sized to bound total drain
+    /// time — for a benchmark workload this is well under a second.
+    fn drainPending(
+        self: *const Server,
+        ring: *IoUring,
+        listen_fd: linux.fd_t,
+        cqes: []linux.io_uring_cqe,
+    ) !void {
+        // Close every still-open connection.
+        var i: usize = 0;
+        while (i < MAX_FD) : (i += 1) {
+            if (slot_table[i]) |slot| {
+                _ = ring.close(ud(.close, slot.fd), slot.fd) catch break;
+            }
+        }
+        // Cap drain at 64 batches of submit-then-poll so a stuck peer
+        // doesn't keep us alive forever.
+        var iter: u32 = 0;
+        while (iter < 64) : (iter += 1) {
+            _ = ring.submit() catch break;
+            const n = ring.copy_cqes(cqes, 0) catch break;
+            if (n == 0) break;
+            var k: u32 = 0;
+            while (k < n) : (k += 1) {
+                self.handleCqe(ring, listen_fd, &cqes[k]) catch {};
             }
         }
     }

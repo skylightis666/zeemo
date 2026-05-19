@@ -165,3 +165,118 @@ fn bake(aa: std.mem.Allocator, content_type: []const u8, encoding: ?[]const u8, 
     @memcpy(total[hdr.len..], body);
     return total;
 }
+
+// ─── Tests ─────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+test "bake assembles status line + headers + body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const baked = try bake(arena.allocator(), "text/css", null, "body{}");
+    try testing.expect(std.mem.startsWith(u8, baked, "HTTP/1.1 200 OK"));
+    try testing.expect(std.mem.indexOf(u8, baked, "Content-Type: text/css") != null);
+    try testing.expect(std.mem.indexOf(u8, baked, "Content-Length: 6") != null);
+    try testing.expect(std.mem.endsWith(u8, baked, "body{}"));
+    // No Content-Encoding when encoding is null
+    try testing.expect(std.mem.indexOf(u8, baked, "Content-Encoding") == null);
+}
+
+test "bake emits Content-Encoding for compressed variant" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const baked = try bake(arena.allocator(), "application/javascript", "br", "x");
+    try testing.expect(std.mem.indexOf(u8, baked, "Content-Encoding: br") != null);
+}
+
+test "handler picks br when client accepts it" {
+    var dir = Dir{
+        .gpa = testing.allocator,
+        .fs_root = "",
+        .map = std.StringHashMap(FileEntry).init(testing.allocator),
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+    };
+    defer dir.deinit();
+    try dir.map.put("a.css", .{
+        .plain = "PLAIN-BYTES",
+        .br = "BR-BYTES",
+        .gz = "GZ-BYTES",
+    });
+    bound_dir = &dir;
+    defer bound_dir = null;
+
+    var out: [256]u8 = undefined;
+    const req = Request{
+        .method = .GET,
+        .path = "/static/a.css",
+        .raw_query = "",
+        .body = "",
+        .close = false,
+        .accepts_br = true,
+        .accepts_gzip = true,
+        .params = .{},
+    };
+    var res = Response.init(&out, false);
+    try handler(&req, &res);
+    try testing.expectEqualStrings("BR-BYTES", res.finalize());
+}
+
+test "handler falls back to plain when no Accept-Encoding match" {
+    var dir = Dir{
+        .gpa = testing.allocator,
+        .fs_root = "",
+        .map = std.StringHashMap(FileEntry).init(testing.allocator),
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+    };
+    defer dir.deinit();
+    try dir.map.put("a.css", .{
+        .plain = "PLAIN-BYTES",
+        .br = null,
+        .gz = null,
+    });
+    bound_dir = &dir;
+    defer bound_dir = null;
+
+    var out: [256]u8 = undefined;
+    const req = Request{
+        .method = .GET,
+        .path = "/static/a.css",
+        .raw_query = "",
+        .body = "",
+        .close = false,
+        .accepts_br = true,
+        .accepts_gzip = true,
+        .params = .{},
+    };
+    var res = Response.init(&out, false);
+    try handler(&req, &res);
+    try testing.expectEqualStrings("PLAIN-BYTES", res.finalize());
+}
+
+test "handler returns 404 for unknown file" {
+    var dir = Dir{
+        .gpa = testing.allocator,
+        .fs_root = "",
+        .map = std.StringHashMap(FileEntry).init(testing.allocator),
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+    };
+    defer dir.deinit();
+    bound_dir = &dir;
+    defer bound_dir = null;
+
+    var out: [256]u8 = undefined;
+    const req = Request{
+        .method = .GET,
+        .path = "/static/missing.css",
+        .raw_query = "",
+        .body = "",
+        .close = false,
+        .accepts_br = false,
+        .accepts_gzip = false,
+        .params = .{},
+    };
+    var res = Response.init(&out, false);
+    try handler(&req, &res);
+    const bytes = res.finalize();
+    try testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 404") != null);
+}

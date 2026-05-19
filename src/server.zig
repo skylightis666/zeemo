@@ -626,3 +626,101 @@ fn syscallResult(r: usize) !usize {
 fn syscallVoid(r: usize) !void {
     _ = try syscallResult(r);
 }
+
+// ─── Tests ─────────────────────────────────────────────────────────────
+//
+// Exercise the request → middleware → handler → response pipeline without
+// the io_uring transport — dispatchHandler is pure logic over a parsed
+// http.Request and an out buffer.
+
+const testing = std.testing;
+
+fn TH_text(_: *const Request, res: *Response) !void {
+    try res.text("hi");
+}
+fn TH_throws(_: *const Request, _: *Response) !void {
+    return error.TestBoom;
+}
+fn TH_mwTag(req: *const Request, res: *Response, ch: *middleware.Chain) !void {
+    try ch.next(req, res);
+    // append a marker so we can assert middleware ran after the handler
+    try res.text(" [mw]");
+}
+fn TH_customError(_: *const Request, res: *Response, err: anyerror) !void {
+    var buf: [64]u8 = undefined;
+    const detail = std.fmt.bufPrint(&buf, "{t}", .{err}) catch "?";
+    try res.problemJson(422, "handler failed", detail);
+}
+
+fn makeParsed(method: http.Method, path: []const u8) http.Request {
+    return .{
+        .method = method,
+        .path = path,
+        .query = "",
+        .body = "",
+        .close = false,
+        .accepts_br = false,
+        .accepts_gzip = false,
+    };
+}
+
+test "dispatchHandler returns the route handler's response" {
+    var server = Server.init(testing.allocator, .{});
+    defer server.deinit();
+    try server.get("/hello", TH_text);
+
+    var out: [1024]u8 = undefined;
+    const bytes = try server.dispatchHandler(makeParsed(.GET, "/hello"), &out);
+    try testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 200") != null);
+    try testing.expect(std.mem.endsWith(u8, bytes, "\r\n\r\nhi"));
+}
+
+test "dispatchHandler returns 404 for unmatched route" {
+    var server = Server.init(testing.allocator, .{});
+    defer server.deinit();
+    try server.get("/known", TH_text);
+
+    var out: [1024]u8 = undefined;
+    const bytes = try server.dispatchHandler(makeParsed(.GET, "/missing"), &out);
+    try testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 404") != null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "Not Found") != null);
+}
+
+test "dispatchHandler runs middleware then handler in order" {
+    var server = Server.init(testing.allocator, .{});
+    defer server.deinit();
+    try server.use(TH_mwTag);
+    try server.get("/hello", TH_text);
+
+    var out: [1024]u8 = undefined;
+    const bytes = try server.dispatchHandler(makeParsed(.GET, "/hello"), &out);
+    // body should be "hi [mw]" — handler ran first writing "hi", then
+    // middleware's post-`chain.next` block appended " [mw]"
+    try testing.expect(std.mem.endsWith(u8, bytes, "\r\n\r\nhi [mw]"));
+}
+
+test "dispatchHandler routes errors through onError" {
+    var server = Server.init(testing.allocator, .{});
+    defer server.deinit();
+    server.onError(TH_customError);
+    try server.get("/boom", TH_throws);
+
+    var out: [1024]u8 = undefined;
+    const bytes = try server.dispatchHandler(makeParsed(.GET, "/boom"), &out);
+    try testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 422") != null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "application/problem+json") != null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "\"detail\":\"TestBoom\"") != null);
+}
+
+test "dispatchHandler honors PUT and DELETE routes" {
+    var server = Server.init(testing.allocator, .{});
+    defer server.deinit();
+    try server.put("/r/:id", TH_text);
+    try server.delete_("/r/:id", TH_text);
+
+    var out: [1024]u8 = undefined;
+    var bytes = try server.dispatchHandler(makeParsed(.PUT, "/r/42"), &out);
+    try testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 200") != null);
+    bytes = try server.dispatchHandler(makeParsed(.DELETE, "/r/42"), &out);
+    try testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 200") != null);
+}

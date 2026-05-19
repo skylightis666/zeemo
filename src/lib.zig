@@ -35,3 +35,18 @@ pub const mw = struct {
 };
 pub const json = @import("json.zig");
 pub const static = @import("static.zig");
+
+// Force `zig build test` to walk every module so transitive tests run.
+// addTest in Zig 0.16 only discovers `test {...}` blocks declared in the
+// root file directly — anonymous `_ = @import(...)` references pull
+// each module into compilation and surface its tests.
+test {
+    _ = @import("server.zig");
+    _ = @import("router.zig");
+    _ = @import("middleware.zig");
+    _ = @import("request.zig");
+    _ = @import("response.zig");
+    _ = @import("http.zig");
+    _ = @import("json.zig");
+    _ = @import("static.zig");
+}

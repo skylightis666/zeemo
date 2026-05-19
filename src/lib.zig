@@ -29,5 +29,9 @@ pub const Params = @import("router.zig").Params;
 pub const MiddlewareFn = @import("middleware.zig").MiddlewareFn;
 pub const ErrorHandlerFn = @import("middleware.zig").ErrorHandlerFn;
 pub const Chain = @import("middleware.zig").Chain;
+/// Stock middlewares ready to plug into `server.use(...)`.
+pub const mw = struct {
+    pub const requestLogger = @import("middleware.zig").requestLogger;
+};
 pub const json = @import("json.zig");
 pub const static = @import("static.zig");

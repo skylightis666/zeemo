@@ -36,6 +36,20 @@ pub fn defaultErrorHandler(_: *const Request, res: *Response, err: anyerror) any
     try res.problemJson(500, "Internal Server Error", detail);
 }
 
+/// Ready-made middleware: writes one `std.log.info` line per request with
+/// method, path, and the response status. Plug into `server.use(...)`.
+///
+/// Routing through `std.log` lets the application customize destination
+/// and formatting via `std.options.logFn`, the Zig-idiomatic way:
+///
+/// ```zig
+/// pub const std_options: std.Options = .{ .logFn = myLogFn };
+/// ```
+pub fn requestLogger(req: *const Request, res: *Response, chain: *Chain) anyerror!void {
+    try chain.next(req, res);
+    std.log.info("{t} {s} -> {d}", .{ req.method, req.path, res.status_code });
+}
+
 /// Per-request iterator over the middleware chain. The server stack-
 /// allocates a Chain for each request and passes its pointer to each
 /// middleware; calling `next()` advances to the next middleware (or to

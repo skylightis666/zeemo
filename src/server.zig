@@ -19,6 +19,7 @@ const Router = router_mod.Router;
 const Request = @import("request.zig").Request;
 const Response = @import("response.zig").Response;
 const middleware = @import("middleware.zig");
+const tls_mod = @import("tls.zig");
 
 pub const Config = struct {
     port: u16 = 8080,
@@ -49,13 +50,17 @@ pub const Config = struct {
     /// engine entry uses "/json/"; users can change or set to empty to
     /// disable.
     big_buf_path_prefix: []const u8 = "/json/",
+    /// When set, the server also opens a TLS listener on `tls.port`. The
+    /// same router serves both — handlers are unaware of the transport.
+    /// See `zeemo.tls.Config` for cert/key/ALPN.
+    tls: ?tls_mod.Config = null,
 };
 
 const BIG_BUF_SIZE = 16 * 1024;
 const MAX_FD: usize = 4096;
 const BIG_POOL_SIZE: u32 = 128;
 
-const Op = enum(u8) { accept = 1, recv = 2, send = 3, close = 4 };
+const Op = enum(u8) { accept = 1, recv = 2, send = 3, close = 4, accept_tls = 5 };
 
 inline fn ud(op: Op, fd: linux.fd_t) u64 {
     return (@as(u64, @intFromEnum(op)) << 32) | @as(u64, @as(u32, @bitCast(fd)));
@@ -76,6 +81,10 @@ const Slot = struct {
     send_len: u32 = 0,
     send_off: u32 = 0,
     close_after_send: bool = false,
+    /// Non-null for TLS-accepted connections. Holds the SSL* + memBIOs +
+    /// ciphertext landing/staging buffers. The recv buffer for TLS slots
+    /// is `tls.cipher_in`; for plain slots it's `parser.recv_slot()`.
+    tls: ?*tls_mod.Conn = null,
 };
 
 /// Per-worker globals. Held in BSS so children inherit zero-init via COW.
@@ -144,11 +153,21 @@ fn allocSlotFor(server: *const Server, fd: linux.fd_t) ?*Slot {
     return slot;
 }
 
+/// Attach a TLS connection to an existing slot. Called from the TLS-accept
+/// path right after allocSlotFor. Returns false on allocation failure, in
+/// which case the caller must free the slot and close the fd.
+fn attachTlsConn(slot: *Slot, ctx: *tls_mod.Context) bool {
+    const conn = tls_mod.Conn.init(slot_allocator, ctx) catch return false;
+    slot.tls = conn;
+    return true;
+}
+
 fn freeSlotFor(fd: linux.fd_t) void {
     const u: usize = @intCast(fd);
     if (u >= MAX_FD) return;
     if (slot_table[u]) |slot| {
         if (slot.big_idx) |b| bigRelease(b);
+        if (slot.tls) |conn| conn.deinit(slot_allocator);
         slot_allocator.free(slot.parser.buf);
         slot_allocator.free(slot.parser.body);
         slot_allocator.free(slot.write_inline);
@@ -290,10 +309,29 @@ pub const Server = struct {
         defer _ = linux.close(listen_fd);
         std.log.info("zeemo: worker {d} listening on :{d}", .{ worker_id, self.config.port });
 
+        // Optional TLS listener + per-worker SSL_CTX. The context is created
+        // post-fork so each worker has its own session cache and counters
+        // (no cross-worker contention).
+        var tls_listen_fd: linux.fd_t = -1;
+        var tls_ctx: ?tls_mod.Context = null;
+        var alpn_buf: [64]u8 = undefined;
+        if (self.config.tls) |tls_cfg| {
+            tls_listen_fd = try makeListener(tls_cfg.port, self.config.listen_backlog);
+            tls_ctx = try tls_mod.Context.init(tls_cfg, &alpn_buf);
+            std.log.info("zeemo: worker {d} TLS listening on :{d} (ALPN={s})", .{ worker_id, tls_cfg.port, tls_cfg.alpn });
+        }
+        defer if (tls_listen_fd >= 0) {
+            _ = linux.close(tls_listen_fd);
+            if (tls_ctx) |*c| c.deinit();
+        };
+
         var ring = try IoUring.init(self.config.ring_entries, 0);
         defer ring.deinit();
 
         _ = try ring.accept_multishot(ud(.accept, 0), listen_fd, null, null, 0);
+        if (tls_listen_fd >= 0) {
+            _ = try ring.accept_multishot(ud(.accept_tls, 0), tls_listen_fd, null, null, 0);
+        }
 
         var cqes: [256]linux.io_uring_cqe = undefined;
         while (!@atomicLoad(bool, &should_stop, .seq_cst)) {
@@ -304,16 +342,17 @@ pub const Server = struct {
             const n = try ring.copy_cqes(&cqes, 0);
             var k: u32 = 0;
             while (k < n) : (k += 1) {
-                self.handleCqe(&ring, listen_fd, &cqes[k]) catch |err| {
+                self.handleCqe(&ring, listen_fd, tls_listen_fd, &tls_ctx, &cqes[k]) catch |err| {
                     std.log.warn("zeemo cqe: {t}", .{err});
                 };
             }
         }
         std.log.info("zeemo: worker {d} draining for shutdown", .{worker_id});
-        // Close the listener so the kernel rejects new SYNs while we drain
+        // Close the listener(s) so the kernel rejects new SYNs while we drain
         // in-flight connections.
         _ = linux.close(listen_fd);
-        try drainPending(self, &ring, listen_fd, &cqes);
+        if (tls_listen_fd >= 0) _ = linux.close(tls_listen_fd);
+        try drainPending(self, &ring, listen_fd, tls_listen_fd, &tls_ctx, &cqes);
     }
 
     /// Run a bounded drain pass after the shutdown flag flips. We process
@@ -324,6 +363,8 @@ pub const Server = struct {
         self: *const Server,
         ring: *IoUring,
         listen_fd: linux.fd_t,
+        tls_listen_fd: linux.fd_t,
+        tls_ctx: *?tls_mod.Context,
         cqes: []linux.io_uring_cqe,
     ) !void {
         // Close every still-open connection.
@@ -342,35 +383,66 @@ pub const Server = struct {
             if (n == 0) break;
             var k: u32 = 0;
             while (k < n) : (k += 1) {
-                self.handleCqe(ring, listen_fd, &cqes[k]) catch {};
+                self.handleCqe(ring, listen_fd, tls_listen_fd, tls_ctx, &cqes[k]) catch {};
             }
         }
     }
 
-    fn handleCqe(self: *const Server, ring: *IoUring, listen_fd: linux.fd_t, cqe: *linux.io_uring_cqe) !void {
+    fn handleCqe(
+        self: *const Server,
+        ring: *IoUring,
+        listen_fd: linux.fd_t,
+        tls_listen_fd: linux.fd_t,
+        tls_ctx: *?tls_mod.Context,
+        cqe: *linux.io_uring_cqe,
+    ) !void {
         switch (udOp(cqe.user_data)) {
-            .accept => try self.handleAccept(ring, listen_fd, cqe),
+            .accept => try self.handleAccept(ring, listen_fd, cqe, null),
+            .accept_tls => try self.handleAccept(ring, tls_listen_fd, cqe, tls_ctx),
             .recv => try self.handleRecv(ring, cqe),
             .send => try self.handleSend(ring, cqe),
             .close => freeSlotFor(udFd(cqe.user_data)),
         }
     }
 
-    fn handleAccept(self: *const Server, ring: *IoUring, listen_fd: linux.fd_t, cqe: *linux.io_uring_cqe) !void {
+    fn handleAccept(
+        self: *const Server,
+        ring: *IoUring,
+        listen_fd: linux.fd_t,
+        cqe: *linux.io_uring_cqe,
+        tls_ctx: ?*?tls_mod.Context,
+    ) !void {
         const more = (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
+        const accept_op: Op = if (tls_ctx != null) .accept_tls else .accept;
         if (cqe.res < 0) {
-            if (!more) _ = try ring.accept_multishot(ud(.accept, 0), listen_fd, null, null, 0);
+            if (!more) _ = try ring.accept_multishot(ud(accept_op, 0), listen_fd, null, null, 0);
             return;
         }
         const fd: linux.fd_t = @intCast(cqe.res);
         const slot = allocSlotFor(self, fd) orelse {
             _ = linux.close(fd);
-            if (!more) _ = try ring.accept_multishot(ud(.accept, 0), listen_fd, null, null, 0);
+            if (!more) _ = try ring.accept_multishot(ud(accept_op, 0), listen_fd, null, null, 0);
             return;
         };
-        const buf = slot.parser.recv_slot();
+        if (tls_ctx) |ctx_opt_ptr| {
+            const ctx = if (ctx_opt_ptr.*) |*c| c else {
+                _ = linux.close(fd);
+                freeSlotFor(fd);
+                if (!more) _ = try ring.accept_multishot(ud(accept_op, 0), listen_fd, null, null, 0);
+                return;
+            };
+            if (!attachTlsConn(slot, ctx)) {
+                _ = linux.close(fd);
+                freeSlotFor(fd);
+                if (!more) _ = try ring.accept_multishot(ud(accept_op, 0), listen_fd, null, null, 0);
+                return;
+            }
+        }
+        // Post the first recv on the correct buffer (cipher_in for TLS,
+        // parser.recv_slot for plain).
+        const buf: []u8 = if (slot.tls) |conn| conn.cipher_in else slot.parser.recv_slot();
         _ = try ring.recv(ud(.recv, fd), fd, .{ .buffer = buf }, 0);
-        if (!more) _ = try ring.accept_multishot(ud(.accept, 0), listen_fd, null, null, 0);
+        if (!more) _ = try ring.accept_multishot(ud(accept_op, 0), listen_fd, null, null, 0);
     }
 
     fn handleRecv(self: *const Server, ring: *IoUring, cqe: *linux.io_uring_cqe) !void {
@@ -380,7 +452,12 @@ pub const Server = struct {
             _ = try ring.close(ud(.close, fd), fd);
             return;
         }
-        try self.drainAndSend(ring, slot, @intCast(cqe.res));
+        const n: u32 = @intCast(cqe.res);
+        if (slot.tls) |_| {
+            try self.tlsDrive(ring, slot, n);
+        } else {
+            try self.drainAndSend(ring, slot, n);
+        }
     }
 
     fn handleSend(self: *const Server, ring: *IoUring, cqe: *linux.io_uring_cqe) !void {
@@ -397,11 +474,150 @@ pub const Server = struct {
             _ = try ring.send(ud(.send, fd), fd, tail, linux.MSG.NOSIGNAL);
             return;
         }
+        // Send fully drained.
+        if (slot.tls) |conn| conn.resetCipherOut();
         if (slot.close_after_send) {
             _ = try ring.close(ud(.close, fd), fd);
             return;
         }
-        try self.drainAndSend(ring, slot, 0);
+        if (slot.tls) |_| {
+            // Re-enter the TLS driver with no new ciphertext; if the parser
+            // already has buffered pipelined plaintext we'll dispatch it,
+            // otherwise the driver posts a fresh recv.
+            try self.tlsDrive(ring, slot, 0);
+        } else {
+            try self.drainAndSend(ring, slot, 0);
+        }
+    }
+
+    /// TLS request/response pump. Called from handleRecv (with new cipher
+    /// bytes) and handleSend (with 0 to drain any buffered plaintext).
+    ///
+    /// Phases:
+    ///   1. BIO_write the newly arrived ciphertext into rbio (if any).
+    ///   2. If handshake not done: SSL_do_handshake. Drain wbio → ring.send
+    ///      any handshake bytes; await more ciphertext if WANT_READ.
+    ///   3. Decrypt loop: SSL_read into parser.recv_slot, feed parser,
+    ///      dispatch handlers. Inline-batch responses in write_inline
+    ///      exactly like the plain path, then SSL_write the batch and
+    ///      drain wbio → cipher_out → ring.send.
+    fn tlsDrive(self: *const Server, ring: *IoUring, slot: *Slot, new_cipher_n: u32) !void {
+        const conn = slot.tls.?;
+        if (new_cipher_n > 0) {
+            try conn.feedCipher(conn.cipher_in[0..new_cipher_n]);
+        }
+        if (!conn.handshake_done) {
+            switch (try conn.runHandshake()) {
+                .done => {},
+                .want_read => {
+                    try flushTlsSend(ring, slot, conn, false);
+                    if (conn.cipher_out_len == 0) try postTlsRecv(ring, slot, conn);
+                    return;
+                },
+            }
+        }
+        // Handshake done — feed plaintext through the parser. We mirror the
+        // plain drainAndSend control flow: inline-batch small responses,
+        // big-buf JSON, close-after for Connection: close.
+        var inline_pos: u32 = 0;
+        var close_after = false;
+        while (true) {
+            // Pull as many plaintext bytes as the parser can accept into
+            // its recv_slot, then call feed once. We do *one* SSL_read per
+            // outer iteration; if feed says need_more we'll loop and read
+            // again — that keeps the existing parser semantics intact.
+            const slot_buf = slot.parser.recv_slot();
+            var fed: u32 = 0;
+            if (slot_buf.len > 0) {
+                const dec = try conn.decrypt(slot_buf);
+                switch (dec.state) {
+                    .ok => fed = dec.n,
+                    .want_read => {
+                        // No more plaintext available. Flush any inline
+                        // batch first, then either send pending cipher or
+                        // post a fresh recv.
+                        if (inline_pos > 0) {
+                            try submitInlineTls(ring, slot, conn, inline_pos, close_after);
+                            return;
+                        }
+                        try flushTlsSend(ring, slot, conn, close_after);
+                        if (conn.cipher_out_len == 0) try postTlsRecv(ring, slot, conn);
+                        return;
+                    },
+                    .closed => {
+                        _ = try ring.close(ud(.close, slot.fd), slot.fd);
+                        return;
+                    },
+                }
+            }
+            switch (slot.parser.feed(fed)) {
+                .protocol_error => {
+                    if (inline_pos > 0) {
+                        submitInlineTls(ring, slot, conn, inline_pos, true) catch {};
+                    } else _ = try ring.close(ud(.close, slot.fd), slot.fd);
+                    return;
+                },
+                .need_more => {
+                    // Parser wants more plaintext; loop and do another
+                    // SSL_read. If the SSL buffer is also drained we'll
+                    // hit want_read and exit.
+                    if (fed == 0) {
+                        if (inline_pos > 0) {
+                            try submitInlineTls(ring, slot, conn, inline_pos, close_after);
+                            return;
+                        }
+                        try flushTlsSend(ring, slot, conn, close_after);
+                        if (conn.cipher_out_len == 0) try postTlsRecv(ring, slot, conn);
+                        return;
+                    }
+                },
+                .ready => |parsed| {
+                    const needs_big = self.config.big_buf_path_prefix.len > 0 and
+                        std.mem.startsWith(u8, parsed.path, self.config.big_buf_path_prefix);
+                    if (needs_big) {
+                        if (inline_pos > 0) {
+                            try submitInlineTls(ring, slot, conn, inline_pos, false);
+                            return;
+                        }
+                        if (slot.big_idx == null) {
+                            slot.big_idx = bigAcquire() orelse {
+                                _ = try ring.close(ud(.close, slot.fd), slot.fd);
+                                return;
+                            };
+                        }
+                        const big = bigSlice(slot.big_idx.?);
+                        const out_bytes = try dispatchHandler(self, parsed, big);
+                        slot.parser.reset(slot.parser.consumed());
+                        try submitBigTls(ring, slot, conn, @intCast(out_bytes.len), parsed.close);
+                        return;
+                    }
+                    const out = slot.write_inline[inline_pos..];
+                    const out_bytes = try dispatchHandler(self, parsed, out);
+                    if (!ptrInsideSlice(out_bytes.ptr, slot.write_inline)) {
+                        // sendPreBaked path — encrypt the external bytes
+                        // straight into cipher_out and send.
+                        if (inline_pos > 0) {
+                            try submitInlineTls(ring, slot, conn, inline_pos, false);
+                            return;
+                        }
+                        slot.parser.reset(slot.parser.consumed());
+                        try submitExternalTls(ring, slot, conn, out_bytes, parsed.close);
+                        return;
+                    }
+                    inline_pos += @intCast(out_bytes.len);
+                    slot.parser.reset(slot.parser.consumed());
+                    if (parsed.close) {
+                        close_after = true;
+                        try submitInlineTls(ring, slot, conn, inline_pos, true);
+                        return;
+                    }
+                    if (inline_pos > self.inline_flush_at) {
+                        try submitInlineTls(ring, slot, conn, inline_pos, false);
+                        return;
+                    }
+                },
+            }
+        }
     }
 
     fn drainAndSend(self: *const Server, ring: *IoUring, slot: *Slot, initial_n: u32) !void {
@@ -545,6 +761,44 @@ fn submitExternal(ring: *IoUring, slot: *Slot, bytes: []const u8, close_after: b
     slot.send_off = 0;
     slot.close_after_send = close_after;
     _ = try ring.send(ud(.send, slot.fd), slot.fd, bytes, linux.MSG.NOSIGNAL);
+}
+
+/// Post a fresh recv into the slot's TLS ciphertext-in buffer.
+fn postTlsRecv(ring: *IoUring, slot: *Slot, conn: *tls_mod.Conn) !void {
+    _ = try ring.recv(ud(.recv, slot.fd), slot.fd, .{ .buffer = conn.cipher_in }, 0);
+}
+
+/// Drain any pending ciphertext from wbio into cipher_out and submit it.
+/// Used during handshake (no plaintext to encrypt — just network-level
+/// TLS messages) and as the post-batch sender when no plaintext is queued.
+/// No-ops if wbio is empty and cipher_out is empty.
+fn flushTlsSend(ring: *IoUring, slot: *Slot, conn: *tls_mod.Conn, close_after: bool) !void {
+    _ = try conn.drainCipher();
+    if (conn.cipher_out_len == 0) return;
+    slot.send_ptr = conn.cipher_out.ptr;
+    slot.send_len = conn.cipher_out_len;
+    slot.send_off = 0;
+    slot.close_after_send = close_after;
+    _ = try ring.send(ud(.send, slot.fd), slot.fd, conn.cipher_out[0..conn.cipher_out_len], linux.MSG.NOSIGNAL);
+}
+
+/// Encrypt the inline plaintext batch and ship it. The plaintext lives in
+/// `slot.write_inline[0..len]`; SSL_write produces ciphertext into wbio
+/// which we drain into cipher_out and hand to io_uring send.
+fn submitInlineTls(ring: *IoUring, slot: *Slot, conn: *tls_mod.Conn, len: u32, close_after: bool) !void {
+    if (len > 0) _ = try conn.encrypt(slot.write_inline[0..len]);
+    try flushTlsSend(ring, slot, conn, close_after);
+}
+
+fn submitBigTls(ring: *IoUring, slot: *Slot, conn: *tls_mod.Conn, len: u32, close_after: bool) !void {
+    const buf = bigSlice(slot.big_idx.?);
+    if (len > 0) _ = try conn.encrypt(buf[0..len]);
+    try flushTlsSend(ring, slot, conn, close_after);
+}
+
+fn submitExternalTls(ring: *IoUring, slot: *Slot, conn: *tls_mod.Conn, bytes: []const u8, close_after: bool) !void {
+    if (bytes.len > 0) _ = try conn.encrypt(bytes);
+    try flushTlsSend(ring, slot, conn, close_after);
 }
 
 fn ptrInsideSlice(ptr: [*]const u8, slice: []const u8) bool {

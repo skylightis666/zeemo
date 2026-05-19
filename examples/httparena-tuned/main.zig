@@ -77,6 +77,14 @@ pub fn main() !void {
         // unless an actual upload lands on that slot.
         .parser_header_buf = 22 * 1024 * 1024,
         .parser_body_buf = 20 * 1024 * 1024,
+        // HttpArena `json-tls` profile: HTTPS on port 8081, ALPN
+        // http/1.1. Certificates are mounted by the runner at /certs.
+        .tls = .{
+            .cert_path = "/certs/server.crt",
+            .key_path = "/certs/server.key",
+            .port = 8081,
+            .alpn = "http/1.1",
+        },
     });
     defer server.deinit();
 

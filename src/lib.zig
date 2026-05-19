@@ -35,6 +35,9 @@ pub const mw = struct {
 };
 pub const json = @import("json.zig");
 pub const static = @import("static.zig");
+/// TLS support (OpenSSL-backed). Set `Config.tls = .{ ... }` to listen for
+/// HTTPS on a second port. See [`tls.Config`](tls.zig).
+pub const tls = @import("tls.zig");
 
 // Force `zig build test` to walk every module so transitive tests run.
 // addTest in Zig 0.16 only discovers `test {...}` blocks declared in the

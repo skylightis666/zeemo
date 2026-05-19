@@ -10,6 +10,18 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // TLS via OpenSSL — required even when tls is unused at runtime because
+    // the symbols are referenced unconditionally in src/tls.zig. On Linux
+    // this is libssl-dev / libssl3; on macOS the build picks up Homebrew
+    // openssl@3 via the pkg-config path below.
+    zeemo_mod.link_libc = true;
+    zeemo_mod.linkSystemLibrary("ssl", .{ .needed = true });
+    zeemo_mod.linkSystemLibrary("crypto", .{ .needed = true });
+    if (target.result.os.tag == .macos) {
+        // Homebrew openssl@3 isn't on the default include/lib path.
+        zeemo_mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/opt/openssl@3/include" });
+        zeemo_mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/opt/openssl@3/lib" });
+    }
 
     // Hello-world example exe.
     const hello_mod = b.createModule(.{

@@ -311,19 +311,22 @@ pub const Server = struct {
 
         // Optional TLS listener + per-worker SSL_CTX. The context is created
         // post-fork so each worker has its own session cache and counters
-        // (no cross-worker contention).
+        // (no cross-worker contention). `tls_ctx` lives in the worker
+        // stack frame because the OpenSSL ALPN callback retains a pointer
+        // into it for the lifetime of the SSL_CTX.
         var tls_listen_fd: linux.fd_t = -1;
-        var tls_ctx: ?tls_mod.Context = null;
-        var alpn_buf: [64]u8 = undefined;
+        var tls_ctx_storage: tls_mod.Context = undefined;
+        var tls_have_ctx = false;
         if (self.config.tls) |tls_cfg| {
             tls_listen_fd = try makeListener(tls_cfg.port, self.config.listen_backlog);
-            tls_ctx = try tls_mod.Context.init(tls_cfg, &alpn_buf);
+            try tls_mod.Context.init(&tls_ctx_storage, tls_cfg);
+            tls_have_ctx = true;
             std.log.info("zeemo: worker {d} TLS listening on :{d} (ALPN={s})", .{ worker_id, tls_cfg.port, tls_cfg.alpn });
         }
-        defer if (tls_listen_fd >= 0) {
-            _ = linux.close(tls_listen_fd);
-            if (tls_ctx) |*c| c.deinit();
-        };
+        defer {
+            if (tls_listen_fd >= 0) _ = linux.close(tls_listen_fd);
+            if (tls_have_ctx) tls_ctx_storage.deinit();
+        }
 
         var ring = try IoUring.init(self.config.ring_entries, 0);
         defer ring.deinit();
@@ -332,6 +335,8 @@ pub const Server = struct {
         if (tls_listen_fd >= 0) {
             _ = try ring.accept_multishot(ud(.accept_tls, 0), tls_listen_fd, null, null, 0);
         }
+
+        const tls_ctx_ptr: ?*tls_mod.Context = if (tls_have_ctx) &tls_ctx_storage else null;
 
         var cqes: [256]linux.io_uring_cqe = undefined;
         while (!@atomicLoad(bool, &should_stop, .seq_cst)) {
@@ -342,7 +347,7 @@ pub const Server = struct {
             const n = try ring.copy_cqes(&cqes, 0);
             var k: u32 = 0;
             while (k < n) : (k += 1) {
-                self.handleCqe(&ring, listen_fd, tls_listen_fd, &tls_ctx, &cqes[k]) catch |err| {
+                self.handleCqe(&ring, listen_fd, tls_listen_fd, tls_ctx_ptr, &cqes[k]) catch |err| {
                     std.log.warn("zeemo cqe: {t}", .{err});
                 };
             }
@@ -352,7 +357,7 @@ pub const Server = struct {
         // in-flight connections.
         _ = linux.close(listen_fd);
         if (tls_listen_fd >= 0) _ = linux.close(tls_listen_fd);
-        try drainPending(self, &ring, listen_fd, tls_listen_fd, &tls_ctx, &cqes);
+        try drainPending(self, &ring, listen_fd, tls_listen_fd, tls_ctx_ptr, &cqes);
     }
 
     /// Run a bounded drain pass after the shutdown flag flips. We process
@@ -364,7 +369,7 @@ pub const Server = struct {
         ring: *IoUring,
         listen_fd: linux.fd_t,
         tls_listen_fd: linux.fd_t,
-        tls_ctx: *?tls_mod.Context,
+        tls_ctx: ?*tls_mod.Context,
         cqes: []linux.io_uring_cqe,
     ) !void {
         // Close every still-open connection.
@@ -393,7 +398,7 @@ pub const Server = struct {
         ring: *IoUring,
         listen_fd: linux.fd_t,
         tls_listen_fd: linux.fd_t,
-        tls_ctx: *?tls_mod.Context,
+        tls_ctx: ?*tls_mod.Context,
         cqe: *linux.io_uring_cqe,
     ) !void {
         switch (udOp(cqe.user_data)) {
@@ -410,7 +415,7 @@ pub const Server = struct {
         ring: *IoUring,
         listen_fd: linux.fd_t,
         cqe: *linux.io_uring_cqe,
-        tls_ctx: ?*?tls_mod.Context,
+        tls_ctx: ?*tls_mod.Context,
     ) !void {
         const more = (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
         const accept_op: Op = if (tls_ctx != null) .accept_tls else .accept;
@@ -424,13 +429,7 @@ pub const Server = struct {
             if (!more) _ = try ring.accept_multishot(ud(accept_op, 0), listen_fd, null, null, 0);
             return;
         };
-        if (tls_ctx) |ctx_opt_ptr| {
-            const ctx = if (ctx_opt_ptr.*) |*c| c else {
-                _ = linux.close(fd);
-                freeSlotFor(fd);
-                if (!more) _ = try ring.accept_multishot(ud(accept_op, 0), listen_fd, null, null, 0);
-                return;
-            };
+        if (tls_ctx) |ctx| {
             if (!attachTlsConn(slot, ctx)) {
                 _ = linux.close(fd);
                 freeSlotFor(fd);

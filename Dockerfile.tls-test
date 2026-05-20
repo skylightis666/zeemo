@@ -1,0 +1,28 @@
+# Локальный smoke-тест json-tls. Собирает zeemo-tuned прямо из этого
+# репозитория (без zig fetch), копируя examples/httparena-tuned внутрь
+# контейнера. Запускать с томами /data и /certs.
+FROM ubuntu:24.04 AS build
+ARG ZIG_VERSION=0.16.0
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl xz-utils libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    ZIG_ARCH="$(uname -m)"; \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" | tar -xJ -C /opt; \
+    mv "/opt/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}" /opt/zig
+ENV PATH="/opt/zig:${PATH}"
+
+WORKDIR /src
+COPY build.zig build.zig.zon ./
+COPY src ./src
+COPY examples ./examples
+RUN zig build --release=fast
+
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libssl3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/zig-out/bin/zeemo-tuned /zeemo-tuned
+EXPOSE 8080 8081
+ENTRYPOINT ["/zeemo-tuned"]

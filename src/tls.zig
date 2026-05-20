@@ -90,35 +90,39 @@ pub const Config = struct {
     alpn: []const u8 = "http/1.1",
 };
 
-/// Worker-wide TLS state: SSL_CTX + the ALPN target. Created once per
-/// worker (after fork) so each worker holds its own session cache and
-/// counters without cross-worker contention.
+/// ALPN target descriptor (length-prefixed view of the target token).
+/// Held inside `Context` and pointed at via the OpenSSL ALPN-cb arg so
+/// the callback can compare length-equal tokens exactly. Cannot live on
+/// the stack because the callback fires asynchronously per-handshake.
+const AlpnTarget = struct {
+    bytes: [64]u8,
+    len: u8,
+};
+
+/// Worker-wide TLS state: SSL_CTX + the ALPN target descriptor. Created
+/// once per worker (after fork) so each worker holds its own session
+/// cache and counters without cross-worker contention.
 pub const Context = struct {
     ctx: *SSL_CTX,
-    /// Stored so the ALPN callback can read it via `SSL_CTX_set_alpn_select_cb`'s
-    /// arg pointer. Lifetime tied to Context; Conn references this slice.
-    alpn_target: []const u8,
+    alpn: AlpnTarget,
 
-    pub fn init(config: Config, alpn_target_buf: *[64]u8) !Context {
+    /// Caller owns the Context storage (typically a stack slot in the
+    /// worker loop). We register a pointer to `self.alpn` with OpenSSL,
+    /// so `self` must stay put for the lifetime of `ctx`.
+    pub fn init(self: *Context, config: Config) !void {
         if (builtin.os.tag != .linux and builtin.os.tag != .macos) {
             return error.TlsUnsupportedOnThisOs;
         }
-        // OPENSSL_INIT_LOAD_SSL_STRINGS | OPENSSL_INIT_LOAD_CRYPTO_STRINGS — safe to
-        // call repeatedly across fork().
         _ = OPENSSL_init_ssl(0x00200002, null);
 
         const method = TLS_server_method();
         const ctx = SSL_CTX_new(method) orelse return error.TlsCtxInitFailed;
         errdefer SSL_CTX_free(ctx);
 
-        // TLS 1.2 floor. 1.3 is preferred (negotiated automatically) but
-        // wrk's TLS implementation handles 1.2 cleanly, and benchmark
-        // hosts on HttpArena run a current OpenSSL where 1.3 is the
-        // default ceiling.
+        // TLS 1.2 floor; 1.3 is negotiated automatically when both ends
+        // support it (current OpenSSL defaults).
         _ = SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, null);
 
-        // Cert + key load. The chain variant accepts a bundle (leaf + intermediates)
-        // in a single PEM, falling back to a single-cert file if the bundle isn't present.
         const cert_z = try std.heap.page_allocator.dupeZ(u8, config.cert_path);
         defer std.heap.page_allocator.free(cert_z);
         const key_z = try std.heap.page_allocator.dupeZ(u8, config.key_path);
@@ -128,14 +132,13 @@ pub const Context = struct {
         if (SSL_CTX_use_PrivateKey_file(ctx, key_z.ptr, SSL_FILETYPE_PEM) != 1) return error.TlsKeyLoadFailed;
         if (SSL_CTX_check_private_key(ctx) != 1) return error.TlsKeyMismatch;
 
-        if (config.alpn.len > 64) return error.TlsAlpnTooLong;
-        @memcpy(alpn_target_buf[0..config.alpn.len], config.alpn);
-        const target_slice = alpn_target_buf[0..config.alpn.len];
+        if (config.alpn.len == 0 or config.alpn.len > 64) return error.TlsAlpnInvalid;
+        self.alpn.len = @intCast(config.alpn.len);
+        @memcpy(self.alpn.bytes[0..config.alpn.len], config.alpn);
 
-        // Cast away const: the callback only reads target_slice.
-        SSL_CTX_set_alpn_select_cb(ctx, alpnSelectCb, @ptrCast(@constCast(target_slice.ptr)));
+        SSL_CTX_set_alpn_select_cb(ctx, alpnSelectCb, @ptrCast(&self.alpn));
 
-        return .{ .ctx = ctx, .alpn_target = target_slice };
+        self.ctx = ctx;
     }
 
     pub fn deinit(self: *Context) void {
@@ -143,11 +146,10 @@ pub const Context = struct {
     }
 };
 
-// ALPN protocol-list format (RFC 7301):
-//   [u8 len][token]...
-// We scan for our target token in the client's offer list and return a
-// pointer + length pointing into the client's wire buffer. If the client
-// didn't offer http/1.1 we return ALERT_FATAL — wrk always offers it.
+// ALPN protocol-list format (RFC 7301):  [u8 len][token]... repeated.
+// We scan the client's offer list for a length-equal byte-equal match
+// against the worker's target. Length equality is critical: a substring
+// like "http" must not match against "http/1.1".
 fn alpnSelectCb(
     _: ?*SSL,
     out: *[*c]const u8,
@@ -156,31 +158,28 @@ fn alpnSelectCb(
     inlen: c_uint,
     arg: ?*anyopaque,
 ) callconv(.c) c_int {
-    const target_ptr = @as([*]const u8, @ptrCast(arg.?));
-    // ALPN tokens we accept are short — http/1.1 is 8 bytes; we trust the
-    // caller (Context.init) for the stored length. Cached in a static-ish
-    // slot via the arg pointer convention; here we recover length by
-    // matching against the wire offers (which carry their own per-token
-    // length byte).
+    const target: *const AlpnTarget = @ptrCast(@alignCast(arg.?));
+    const tlen: c_uint = target.len;
     var i: c_uint = 0;
     while (i < inlen) {
         const token_len: c_uint = in[i];
         if (token_len == 0) return SSL_TLSEXT_ERR_ALERT_FATAL;
         i += 1;
         if (i + token_len > inlen) return SSL_TLSEXT_ERR_ALERT_FATAL;
-        // Compare token bytes against the worker's stored target.
-        var match = true;
-        var j: c_uint = 0;
-        while (j < token_len) : (j += 1) {
-            if (target_ptr[j] != in[i + j]) {
-                match = false;
-                break;
+        if (token_len == tlen) {
+            var match = true;
+            var j: c_uint = 0;
+            while (j < token_len) : (j += 1) {
+                if (target.bytes[j] != in[i + j]) {
+                    match = false;
+                    break;
+                }
             }
-        }
-        if (match) {
-            out.* = in + i;
-            outlen.* = @intCast(token_len);
-            return SSL_TLSEXT_ERR_OK;
+            if (match) {
+                out.* = in + i;
+                outlen.* = @intCast(token_len);
+                return SSL_TLSEXT_ERR_OK;
+            }
         }
         i += token_len;
     }
